@@ -239,16 +239,21 @@ const EXCLUDED_CATS = new Set([
   'CEX',
 ]);
 
-const VERSIONED_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const VERSIONED_RE = /(?:\s|[a-z])(?:V\d+(?:\.\d+)?|v\d+(?:\.\d+)?)$|\s\d+\.\d+$/;
 const WRAPPED_WORD_RE = /\b(wrapped|staked|staking|bridged|bridge)\b/i;
+const ST_TOKEN_RE = /\bst[A-Z]{2,}\b/;
 const EXCHANGE_PREFIX_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
+
+function isWrappedOrStakedName(name: string): boolean {
+  return WRAPPED_WORD_RE.test(name) || ST_TOKEN_RE.test(name);
+}
 
 const GENERIC_SLUG_ROOTS = new Set([
   'meta', 'open', 'defi', 'swap', 'pool', 'earn', 'yield', 'cash', 'coin', 'bank', 'hash', 'star',
   'core', 'base', 'zero', 'omni', 'true', 'real', 'gold', 'blue', 'high', 'fast', 'safe', 'auto',
   'poly', 'multi', 'cross', 'super', 'hyper', 'ultra', 'prime', 'alpha', 'delta', 'gamma', 'sigma',
   'omega', 'liquid', 'stable', 'ether', 'bitcoin', 'solana', 'chain', 'layer', 'block', 'token',
-  'finance', 'capital', 'market', 'network', 'protocol',
+  'finance', 'capital', 'market', 'network', 'protocol', 'the', 'usd', 'cap', 'sky',
 ]);
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -783,6 +788,8 @@ export function fitTokenOddsModel(
   const mChains = evalOddsSubset(cleanUniverse, yAll, asOf, [...keptFeatures, 'chains']);
   const mNoise = evalOddsSubset(cleanUniverse, yAll, asOf, [...keptFeatures, 'noise']);
 
+  const pctRate = (cat: string): string => `${Math.round((encFull.rates[cat]?.smoothed ?? baseRate) * 100)}%`;
+
   const ablation: AblationRow[] = [
     {
       term: 'Category base rate only',
@@ -791,7 +798,7 @@ export function fitTokenOddsModel(
       cv_delta: 0,
       wf_delta: 0,
       decision: 'BASELINE',
-      note: 'Smoothed sector tokenization rate (Lending 74%, Dexs 67% vs Risk Curators 13%).',
+      note: `Smoothed sector tokenization rate (Lending ${pctRate('Lending')}, Dexs ${pctRate('Dexs')} vs Risk Curators ${pctRate('Risk Curators')}).`,
     },
     {
       term: '+ TVL scale ln(TVL)',
@@ -911,6 +918,25 @@ export function holdDaysFor(age: number | null): number {
   return 30;
 }
 
+export function stepGasBreakdown(chain: string, weeks: number): {
+  tier: 'L1_HIGH' | 'L2_LOW' | 'ALT_FAST' | 'BTC_TRON';
+  step1: number;
+  step2: number;
+  step3: number;
+  step4: number;
+  step7: number;
+  total: number;
+} {
+  const gas = chainGasTier(chain);
+  const step1 = round2(gas.setupGas * 0.4);
+  const step2 = round2(gas.setupGas - step1);
+  const step3 = round2(gas.weeklyGas);
+  const step4 = round2(weeks * gas.weeklyGas);
+  const step7 = round2(gas.unwindGas);
+  const total = round2(step1 + step2 + step3 + step4 + step7);
+  return { tier: gas.tier, step1, step2, step3, step4, step7, total };
+}
+
 /** Pro-rata farm economics: gross drop, gas, capital opportunity cost, net EV, $/hour, min viable stake, and verdict. */
 export function computeFarmEconomics(
   p: SnapshotProtocol,
@@ -921,16 +947,16 @@ export function computeFarmEconomics(
   oppApr = 0.05,
 ): FarmEconomics {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'Ethereum';
-  const gas = chainGasTier(chain);
   const holdDays = holdDaysFor(age);
   const weeks = Math.max(4, Math.round(holdDays / 7));
-  const gasCost = round2(gas.setupGas + weeks * gas.weeklyGas + gas.unwindGas);
+  const gas = stepGasBreakdown(chain, weeks);
+  const gasCost = gas.total;
   const oppCost = round2(stakeUsd * oppApr * (holdDays / 365));
   const totalCost = round2(gasCost + oppCost);
   const grossDrop = round2((stakeUsd / Math.max(1, p.tvl_usd)) * airdropShare * impliedUsd);
   const netEv = round2(grossDrop - totalCost);
-  // Active farmer time: 30m setup + 8m/week cadence + 20m claim/unwind
-  const activeHours = round2((30 + weeks * 8 + 20) / 60);
+  // Active farmer time matches exact sum of 7 steps: 10 + 15 + 10 + (weeks * 8) + 0 + 10 + 10 = 55 + weeks * 8 min
+  const activeHours = round2((55 + weeks * 8) / 60);
   const netPerHour = round2(netEv / Math.max(0.25, activeHours));
 
   // Break-even stake: stake * ((airdropShare * implied / tvl) - oppApr * holdDays / 365) = gasCost
@@ -1030,41 +1056,42 @@ function categoryPrimaryAction(p: SnapshotProtocol, stake: number, chain: string
 
 /** 7 concrete, costed, time-budgeted farm steps derived strictly from snapshot fields. */
 export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmStepDetail[] {
-  const gas = chainGasTier(econ.chain);
+  const gas = stepGasBreakdown(econ.chain, econ.weeks);
   const { primary, secondary } = categoryPrimaryAction(p, econ.stake_usd, econ.chain);
+  const poolPct = Math.round(econ.airdrop_share * 100);
   const minStakeNote =
     econ.verdict === 'DILUTED'
-      ? `Note: at $${econ.stake_usd.toLocaleString()} this $${(p.tvl_usd / 1e6).toFixed(0)}M TVL pool is diluted (min viable ~$${econ.min_viable_stake_usd >= 1e8 ? '100M+' : econ.min_viable_stake_usd.toLocaleString()}); only proceed if already deploying base yield.`
-      : `At $${econ.stake_usd.toLocaleString()} stake, pro-rata 5% pool EV is ~$${econ.gross_drop_usd.toFixed(2)} gross vs $${econ.total_cost_usd.toFixed(2)} all-in cost.`;
+      ? `Note: at $${econ.stake_usd.toLocaleString('en-US')} this $${(p.tvl_usd / 1e6).toFixed(0)}M TVL pool is diluted (min viable ~$${econ.min_viable_stake_usd >= 1e8 ? '100M+' : econ.min_viable_stake_usd.toLocaleString('en-US')}); only proceed if already deploying base yield.`
+      : `At $${econ.stake_usd.toLocaleString('en-US')} stake, pro-rata ${poolPct}% pool EV is ~$${econ.gross_drop_usd.toFixed(2)} gross vs $${econ.total_cost_usd.toFixed(2)} all-in cost.`;
 
   const raw: Array<{ phase: string; action: string; cost: string; time: string }> = [
     {
       phase: '1. Setup & Funding',
-      action: `Isolate a dedicated wallet for ${p.name}, fund it on ${econ.chain} with $${econ.stake_usd.toLocaleString()} plus a gas buffer, and verify the official contract address.`,
-      cost: `~$${(gas.setupGas * 0.4).toFixed(2)} gas on ${econ.chain}`,
+      action: `Isolate a dedicated wallet for ${p.name}, fund it on ${econ.chain} with $${econ.stake_usd.toLocaleString('en-US')} plus a gas buffer, and verify the official contract address.`,
+      cost: `~$${gas.step1.toFixed(2)} gas on ${econ.chain}`,
       time: '10 min',
     },
     {
       phase: '2. Core Position',
       action: primary,
-      cost: `$${econ.stake_usd.toLocaleString()} capital + ~$${(gas.setupGas * 0.6).toFixed(2)} gas`,
+      cost: `$${econ.stake_usd.toLocaleString('en-US')} capital + ~$${gas.step2.toFixed(2)} gas`,
       time: '15 min',
     },
     {
       phase: '3. Depth Signal',
       action: secondary,
-      cost: `~$${gas.weeklyGas.toFixed(2)} execution gas + minimal spread`,
+      cost: `~$${gas.step3.toFixed(2)} execution gas + minimal spread`,
       time: '10 min',
     },
     {
       phase: '4. Weekly Cadence',
       action: `Run one qualifying touchpoint on ${p.name} (${econ.chain}) each week for ${econ.weeks} weeks—compound yield, adjust collateral, or execute one small swap.`,
-      cost: `~$${(econ.weeks * gas.weeklyGas).toFixed(2)} total gas (${econ.weeks} wks)`,
+      cost: `~$${gas.step4.toFixed(2)} total gas (${econ.weeks} wks)`,
       time: `8 min/week (${econ.weeks * 8} min total)`,
     },
     {
       phase: '5. Hold Window',
-      action: `Maintain the $${econ.stake_usd.toLocaleString()} ${p.name} position across at least ${econ.hold_days} days to capture multiple snapshot epochs. ${minStakeNote}`,
+      action: `Maintain the $${econ.stake_usd.toLocaleString('en-US')} ${p.name} position across at least ${econ.hold_days} days to capture multiple snapshot epochs. ${minStakeNote}`,
       cost: `~$${econ.opp_cost_usd.toFixed(2)} capital opp cost at 5% APR`,
       time: `${econ.hold_days} days passive hold`,
     },
@@ -1077,7 +1104,7 @@ export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmSt
     {
       phase: '7. Claim & Unwind',
       action: `Withdraw principal from ${p.name} on ${econ.chain}, revoke lingering token allowances, and reconcile realized airdrop proceeds against $${econ.total_cost_usd.toFixed(2)} all-in cost.`,
-      cost: `~$${gas.unwindGas.toFixed(2)} unwind & revoke gas`,
+      cost: `~$${gas.step7.toFixed(2)} unwind & revoke gas`,
       time: '10 min',
     },
   ];
@@ -1151,7 +1178,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const liveRoots = new Map<string, SnapshotProtocol>();
   for (const p of liveAll) {
     const seg = p.slug.split('-')[0]!.toLowerCase();
-    if (seg.length >= 4 && !GENERIC_SLUG_ROOTS.has(seg) && !liveRoots.has(seg)) {
+    if (seg.length >= 3 && !GENERIC_SLUG_ROOTS.has(seg) && !liveRoots.has(seg)) {
       liveRoots.set(seg, p);
     }
   }
@@ -1196,7 +1223,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         reason_code: 'bridge_lst',
         reason_label: `Excluded derivative/bridge category (${p.category})`,
       });
-    } else if (VERSIONED_RE.test(p.name) || WRAPPED_WORD_RE.test(p.name)) {
+    } else if (VERSIONED_RE.test(p.name) || isWrappedOrStakedName(p.name)) {
       exclVerWrap++;
       excluded.push({
         slug: p.slug,
@@ -1251,7 +1278,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     (p) =>
       !(p.category !== null && EXCLUDED_CATS.has(p.category)) &&
       !VERSIONED_RE.test(p.name) &&
-      !WRAPPED_WORD_RE.test(p.name) &&
+      !isWrappedOrStakedName(p.name) &&
       !EXCHANGE_PREFIX_RE.test(p.name),
   );
   const { summary: oddsModel, predict: predictOdds } = fitTokenOddsModel(cleanUniverse, snapshot.as_of);

@@ -11,6 +11,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { BoardRow } from './lib/model.ts';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
@@ -48,6 +49,45 @@ function copyTreeClean(fromDir: string, toDir: string): string[] {
   return copied;
 }
 
+/** Assert exact arithmetic parity between farm_economics summary and the 7 step strings for every row. */
+function verifyFarmArithmetic(board: BoardRow[]): string | null {
+  for (const row of board) {
+    if (row.farm_steps.length !== 7) return `${row.slug}: expected 7 farm steps, got ${row.farm_steps.length}`;
+    let gasSum = 0;
+    let activeMin = 0;
+    for (let i = 0; i < row.farm_steps.length; i++) {
+      const st = row.farm_steps[i]!;
+      const costMatch = st.match(/Cost: ([^.]+(?:\.\d+)?[^.]*)\./);
+      const timeMatch = st.match(/Time: ([^.]+)\./);
+      if (!costMatch || !timeMatch) return `${row.slug} step ${i + 1}: missing Cost/Time segment`;
+      const costText = costMatch[1]!;
+      const timeText = timeMatch[1]!;
+      // Steps 1, 2, 3, 4, 7 carry gas amounts (~$X.XX); step 5 is opp cost; step 6 is $0.00
+      if (i !== 4 && i !== 5) {
+        const gm = costText.match(/~\$(\d+(?:\.\d{2})?)/);
+        if (!gm) return `${row.slug} step ${i + 1}: missing gas dollar figure in "${costText}"`;
+        gasSum += Number(gm[1]!);
+      }
+      if (i !== 4) {
+        const totalMinMatch = timeText.match(/\((\d+)\s+min\s+total\)/);
+        const plainMinMatch = timeText.match(/^(\d+)\s+min$/);
+        if (totalMinMatch) activeMin += Number(totalMinMatch[1]!);
+        else if (plainMinMatch) activeMin += Number(plainMinMatch[1]!);
+        else return `${row.slug} step ${i + 1}: unparseable active time "${timeText}"`;
+      }
+    }
+    const roundedGas = Math.round(gasSum * 100) / 100;
+    const expectedHours = Math.round((activeMin / 60) * 100) / 100;
+    if (Math.abs(roundedGas - row.farm_economics.gas_cost_usd) > 1e-6) {
+      return `${row.slug}: 7-step gas sum $${roundedGas.toFixed(2)} !== summary $${row.farm_economics.gas_cost_usd.toFixed(2)}`;
+    }
+    if (Math.abs(expectedHours - row.farm_economics.active_hours) > 1e-6) {
+      return `${row.slug}: 7-step active hours ${expectedHours}h (${activeMin}m) !== summary ${row.farm_economics.active_hours}h`;
+    }
+  }
+  return null;
+}
+
 const inputArg = readArg('input', '/input');
 const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
 if (!existsSync(inputFile)) {
@@ -60,7 +100,7 @@ const skipDossier = process.argv.includes('--skip-dossier');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const { board, radar } = buildRadar(snapshot);
-const issue = boardIssue(board, snapshot, radar.accounting);
+const issue = boardIssue(board, snapshot, radar.accounting) ?? verifyFarmArithmetic(board);
 if (issue !== null) {
   process.stderr.write(`meridian radar: gate check failed: ${issue}\n`);
   process.exit(1);

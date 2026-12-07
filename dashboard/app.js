@@ -150,16 +150,19 @@
   function computeFarmEconomics(row, impliedUsd, stake, airdropShare) {
     const chain = row.chains?.length ? row.chains[0] : 'Ethereum';
     const gas = chainGas(chain), fe = row.farm_economics;
-    const gasCost = Math.round((gas.setup + fe.weeks * gas.weekly + gas.unwind) * 100) / 100;
-    const oppCost = Math.round(stake * DATA.farm_defaults.opp_apr * (fe.hold_days / 365) * 100) / 100;
-    const totalCost = Math.round((gasCost + oppCost) * 100) / 100;
-    const grossDrop = Math.round((stake / Math.max(1, row.tvl_usd)) * airdropShare * impliedUsd * 100) / 100;
-    const netEv = Math.round((grossDrop - totalCost) * 100) / 100;
-    const netHr = Math.round((netEv / Math.max(0.25, fe.active_hours)) * 100) / 100;
+    const r2 = (n) => Math.round(n * 100) / 100;
+    const s1 = r2(gas.setup * 0.4), s2 = r2(gas.setup - s1), s3 = r2(gas.weekly), s4 = r2(fe.weeks * gas.weekly), s7 = r2(gas.unwind);
+    const gasCost = r2(s1 + s2 + s3 + s4 + s7);
+    const oppCost = r2(stake * DATA.farm_defaults.opp_apr * (fe.hold_days / 365));
+    const totalCost = r2(gasCost + oppCost);
+    const grossDrop = r2((stake / Math.max(1, row.tvl_usd)) * airdropShare * impliedUsd);
+    const netEv = r2(grossDrop - totalCost);
+    const activeHours = r2((55 + fe.weeks * 8) / 60);
+    const netHr = r2(netEv / Math.max(0.25, activeHours));
     const netRate = (airdropShare * impliedUsd) / Math.max(1, row.tvl_usd) - DATA.farm_defaults.opp_apr * (fe.hold_days / 365);
     const minStake = netRate > 0.0001 ? Math.ceil(gasCost / netRate) : 999999999;
     const verdict = netEv >= 5 && netHr >= 3 ? 'FARM' : (netEv > -5 && minStake <= 25000 ? 'SELECTIVE' : 'DILUTED');
-    return { chain, gasLabel: gas.label, hold: fe.hold_days, weeks: fe.weeks, activeHours: fe.active_hours, gasCost, oppCost, totalCost, grossDrop, netEv, netHr, minStake, verdict };
+    return { chain, gasLabel: gas.label, hold: fe.hold_days, weeks: fe.weeks, activeHours, gasCost, oppCost, totalCost, grossDrop, netEv, netHr, minStake, verdict };
   }
 
   function liveRowMetrics(row) {
@@ -214,6 +217,7 @@
     });
     const k = state.sort, d = state.dir;
     const keyVal = (x) => {
+      if (k === 'rank') return x.liveRank;
       if (k === 'name') return x.raw.name.toLowerCase();
       if (k === 'tvl') return x.raw.tvl_usd;
       if (k === 'chg') return x.raw.change_7d ?? -1e9;
@@ -308,7 +312,7 @@
       el('div', { class: 'card hero-thesis' },
         el('div', null,
           el('h1', { text: `${acc.ranked} pre-token protocols priced by live peers, with costed farm verdicts` }),
-          el('p', { text: `Every coefficient is fitted directly from this snapshot's ${vm.n_cal} live non-CEX peers and verified on two blind held-out tests. Protocols recording no token rank by Risk-Adjusted Implied Value (Huber Cond. Value × Peer Token Odds); estimates are never a launch guarantee.` }),
+          el('p', { text: `Every coefficient is fitted from this snapshot's ${vm.n_cal} live non-CEX peers and verified on two held-out tests. Large-TVL watchlist leaders dilute ${fmtStake(state.stake)} stakes; filter Actionable Early (${farmN} FARM) for positive-$/hr farms. Estimates are never a launch guarantee.` }),
         ),
         el('div', { class: 'acct-bar-wrap' },
           el('div', { class: 'acct-bar', role: 'img', 'aria-label': '758 protocol accounting split' },
@@ -354,7 +358,7 @@
     const vm = DATA.value_model, om = DATA.odds_model;
     return el('div', { class: 'formula-ribbon' },
       el('span', { class: 'eq', text: `Model: Implied = exp(${vm.beta[0].toFixed(3)} + ${vm.beta[1].toFixed(3)}·ln TVL) × PeerOdds(TVL, age, 7d, sector)` }),
-      el('span', { class: 'audit', html: `Two-Test Gate: <b>Huber KEPT</b> (LOO ${vm.loo_med_mult.toFixed(2)}x, WF ${vm.wf_med_mult.toFixed(2)}x) · <b>Odds 4-term KEPT</b> (AUC ${om.cv_auc.toFixed(3)}) · Noise hash FAILS both` }),
+      el('span', { class: 'audit', html: `Two-Test Gate: <b>Huber KEPT</b> (LOO ${vm.loo_med_mult.toFixed(2)}x, WF ${vm.wf_med_mult.toFixed(2)}x) · <b>Odds 4-term KEPT</b> (AUC ${om.cv_auc.toFixed(3)}) · Noise hash fails both model gates` }),
     );
   }
 
@@ -402,8 +406,9 @@
     const fNodes = [search];
     if (state.tab === 'radar') {
       const hasF = state.q || state.scope !== 'all' || state.category !== 'all' || state.chain !== 'all' || state.verdict !== 'all';
+      const lendPct = Math.round((DATA.odds_model.category_rates.Lending?.smoothed ?? DATA.odds_model.base_rate) * 100);
       fNodes.push(
-        mkSel('Scope filter', [['all', 'All scopes (172)'], ['watchlist', 'Watchlist >=$50M (40)'], ['early', 'Early <$50M (132)']], state.scope, (v) => { state.scope = v; writeHash(); render(); }),
+        mkSel('Scope filter', [['all', `All scopes (${acc.ranked})`], ['watchlist', `Watchlist >=$50M (${acc.watchlist})`], ['early', `Early <$50M (${acc.early})`]], state.scope, (v) => { state.scope = v; writeHash(); render(); }),
         mkSel('Category filter', [['all', 'All categories'], ...cats.map((c) => [c, c])], state.category, (v) => { state.category = v; writeHash(); render(); }),
         mkSel('Chain filter', [['all', 'All chains'], ...chains.slice(0, 30).map((c) => [c, `${c} (${cc[c]})`])], state.chain, (v) => { state.chain = v; writeHash(); render(); }),
         mkSel('Verdict filter', [['all', 'All verdicts'], ['FARM', 'FARM (Positive $/hr)'], ['SELECTIVE', 'SELECTIVE'], ['DILUTED', 'DILUTED']], state.verdict, (v) => { state.verdict = v; writeHash(); render(); }),
@@ -416,7 +421,7 @@
           },
         }),
         el('button', {
-          type: 'button', class: 'chip', 'aria-pressed': state.category === 'Lending' ? 'true' : 'false', text: 'Lending (74% odds)',
+          type: 'button', class: 'chip', 'aria-pressed': state.category === 'Lending' ? 'true' : 'false', text: `Lending (${lendPct}% odds)`,
           onclick: () => { state.category = state.category === 'Lending' ? 'all' : 'Lending'; writeHash(); render(); },
         }),
         hasF ? el('button', {
@@ -433,7 +438,7 @@
     if (!list.length) {
       return el('section', { class: 'card table-card' }, el('div', { class: 'empty-state' },
         el('h3', { text: 'No pre-token protocols match these filters' }),
-        el('p', { class: 'dim', text: 'Reset filters to inspect the full 172-protocol pre-token radar.' }),
+        el('p', { class: 'dim', text: `Reset filters to inspect the full ${DATA.accounting.ranked}-protocol pre-token radar.` }),
         el('button', { type: 'button', class: 'btn-primary', text: 'Clear all filters', onclick: () => { state.q = ''; state.scope = 'all'; state.category = 'all'; state.chain = 'all'; state.verdict = 'all'; writeHash(); render(); } }),
       ));
     }
@@ -442,7 +447,7 @@
     const thSort = (key, label, right) => {
       const act = state.sort === key;
       return el('th', { scope: 'col', class: `${right ? 'right ' : ''}${act ? 'active-sort' : ''}` },
-        el('button', { type: 'button', onclick: () => { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = key === 'name' ? 1 : -1; } writeHash(); render(); } },
+        el('button', { type: 'button', onclick: () => { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = (key === 'name' || key === 'rank') ? 1 : -1; } writeHash(); render(); } },
           label, act ? (state.dir < 0 ? ' ↓' : ' ↑') : ''),
       );
     };
@@ -476,7 +481,7 @@
 
     return el('section', { class: 'card table-card' }, el('div', { class: 'table-wrap' }, el('table', null,
       el('thead', null, el('tr', null,
-        thSort('implied', 'Rank', false), thSort('name', 'Protocol', false), thSort('tvl', 'TVL', true),
+        thSort('rank', 'Rank', false), thSort('name', 'Protocol', false), thSort('tvl', 'TVL', true),
         thSort('chg', '7d', true), thSort('age', 'Age', true), thSort('cond', 'Cond. Value (P25–75)', true),
         thSort('odds', 'Peer Odds', true), thSort('implied', 'Implied Value', true), thSort('hr', 'Net EV / $/hr', true),
         el('th', { scope: 'col', class: 'right', text: 'Verdict' }),
@@ -538,10 +543,12 @@
         el('td', { class: 'right' }, el('span', { class: `badge ${decCls(r.decision)}`, text: r.decision })),
       ))),
     );
-    const slider = (label, valText, min, max, step, val, onInput) => {
+    const slider = (label, fmtVal, min, max, step, val, onSet) => {
+      const out = el('b', { class: 'num', text: fmtVal(val) });
       const inp = el('input', { type: 'range', min, max, step, value: val });
-      inp.addEventListener('input', () => { onInput(Number(inp.value)); render(); });
-      return el('div', { class: 'slider-box' }, el('div', { class: 'slider-head' }, el('span', { text: label }), el('b', { class: 'num', text: valText })), inp);
+      inp.addEventListener('input', () => { const v = Number(inp.value); onSet(v); out.textContent = fmtVal(v); });
+      inp.addEventListener('change', () => render());
+      return el('div', { class: 'slider-box' }, el('div', { class: 'slider-head' }, el('span', { text: label }), out), inp);
     };
 
     return el('div', { class: 'val-grid' },
@@ -566,9 +573,9 @@
         el('h2', { text: '3. Interactive Sensitivity Sandbox (Live Recalculation)' }),
         el('p', { class: 'sub', text: 'Stress-test TVL elasticity, peer-odds weight, and drop pool share. Every rank and $/hr verdict updates immediately.' }),
         el('div', { class: 'sandbox-grid' },
-          slider('TVL Slope Shift', (vm.beta[1] + state.slopeAdj).toFixed(2), -0.25, 0.25, 0.05, state.slopeAdj, (v) => { state.slopeAdj = v; }),
-          slider('Peer Odds Exponent', `${state.oddsPower.toFixed(2)}${state.oddsPower === 0 ? ' (Raw Cond.)' : ''}`, 0, 1.5, 0.25, state.oddsPower, (v) => { state.oddsPower = v; }),
-          slider('Airdrop Pool %', `${Math.round(state.airdrop * 100)}%`, 0.02, 0.12, 0.01, state.airdrop, (v) => { state.airdrop = v; }),
+          slider('TVL Slope Shift', (v) => (vm.beta[1] + v).toFixed(2), -0.25, 0.25, 0.05, state.slopeAdj, (v) => { state.slopeAdj = v; }),
+          slider('Peer Odds Exponent', (v) => `${v.toFixed(2)}${v === 0 ? ' (Raw Cond.)' : ''}`, 0, 1.5, 0.25, state.oddsPower, (v) => { state.oddsPower = v; }),
+          slider('Airdrop Pool %', (v) => `${Math.round(v * 100)}%`, 0.02, 0.12, 0.01, state.airdrop, (v) => { state.airdrop = v; }),
         ),
         el('div', null, el('button', { type: 'button', class: 'theme-btn', text: 'Reset to Fitted Defaults', onclick: () => { state.slopeAdj = 0; state.oddsPower = 1; state.airdrop = DATA.farm_defaults.airdrop_share; render(); } })),
       ),
@@ -628,7 +635,7 @@
           el('div', { class: 'eq-box hl' }, el('span', { text: '= Implied Value' }), el('b', { text: fmtUsd(m.implied) })),
         ),
         el('div', { html: detailRangeSvg(row) }),
-        el('p', { class: 'drawer-sub', text: `TVL ${fmtUsd(row.tvl_usd)} (${fmtPct(row.change_7d, true)} 7d) · ${row.category || 'Other'} peer token rate ${(row.cat_token_rate * 100).toFixed(0)}% (n=${row.cat_peer_count}). LOO conformal bands cover ${(DATA.value_model.cov50 * 100).toFixed(0)}% (P25–P75) & ${(DATA.value_model.cov80 * 100).toFixed(0)}% (P10–P90).` }),
+        el('p', { class: 'drawer-sub', text: `Odds inputs: TVL ${fmtUsd(row.tvl_usd)}, age ${fmtAge(row.age_days)}, 7d ${fmtPct(row.change_7d, true)}, ${row.category || 'Other'} peer rate ${(row.cat_token_rate * 100).toFixed(0)}% (n=${row.cat_peer_count}). Conformal LOO bands cover ${(DATA.value_model.cov50 * 100).toFixed(0)}% (P25–P75) & ${(DATA.value_model.cov80 * 100).toFixed(0)}% (P10–P90).` }),
         row.closest_peers?.length ? el('div', { class: 'peer-strip' }, row.closest_peers.map((cp) => el('div', { class: 'peer-chip' },
           el('strong', { text: `Comp: ${cp.name}` }),
           el('span', { text: `${fmtUsd(cp.tvl_usd)} TVL → ${fmtUsd(cp.mcap_usd)} (${cp.ratio.toFixed(2)}x)` }),
@@ -649,9 +656,25 @@
         el('ol', { class: 'step-list' }, row.farm_steps.map((st, idx) => {
           const key = `${row.slug}:${idx}`, done = Boolean(state.checked[key]);
           const ci = st.indexOf(' Cost: '), ti = st.indexOf(' Time: ');
-          const action = ci >= 0 ? st.slice(0, ci) : st;
-          const costStr = ci >= 0 && ti > ci ? st.slice(ci + 7, ti - 1) : '';
+          let action = ci >= 0 ? st.slice(0, ci) : st;
+          let costStr = ci >= 0 && ti > ci ? st.slice(ci + 7, ti - 1) : '';
           const timeStr = ti >= 0 ? st.slice(ti + 7).replace(/\.$/, '') : '';
+          const liveCustom = state.stake !== DATA.farm_defaults.stake_usd || Math.abs(state.airdrop - DATA.farm_defaults.airdrop_share) > 1e-6 || state.slopeAdj !== 0 || state.oddsPower !== 1;
+          if (liveCustom) {
+            const defStake = fmtStake(DATA.farm_defaults.stake_usd), curStake = fmtStake(state.stake);
+            const poolPct = Math.round(state.airdrop * 100);
+            action = action.split(defStake).join(curStake);
+            costStr = costStr.split(defStake).join(curStake);
+            if (idx === 4) {
+              const note = ec.verdict === 'DILUTED'
+                ? `Note: at ${curStake} this $${(row.tvl_usd / 1e6).toFixed(0)}M TVL pool is diluted (min viable ~${ec.minStake >= 1e8 ? '$100M+' : fmtStake(ec.minStake)}); only proceed if already deploying base yield.`
+                : `At ${curStake} stake, pro-rata ${poolPct}% pool EV is ~$${ec.grossDrop.toFixed(2)} gross vs $${ec.totalCost.toFixed(2)} all-in cost.`;
+              action = `Maintain the ${curStake} ${row.name} position across at least ${ec.hold} days to capture multiple snapshot epochs. ${note}`;
+              costStr = `~$${ec.oppCost.toFixed(2)} capital opp cost at 5% APR`;
+            } else if (idx === 6) {
+              action = `Withdraw principal from ${row.name} on ${ec.chain}, revoke lingering token allowances, and reconcile realized airdrop proceeds against $${ec.totalCost.toFixed(2)} all-in cost.`;
+            }
+          }
           const cb = el('input', { type: 'checkbox', checked: done ? 'checked' : null, 'aria-label': `Mark step ${idx + 1} done` });
           cb.addEventListener('change', () => { state.checked[key] = cb.checked; openProtocolDetail(row.slug); });
           return el('li', { class: `step-item${done ? ' done' : ''}` },
