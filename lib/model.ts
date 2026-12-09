@@ -49,6 +49,8 @@ export interface FarmStepDetail {
   action: string;
   cost: string;
   time: string;
+  when: string;
+  tx: number;
   text: string;
 }
 
@@ -68,7 +70,9 @@ export interface FarmEconomics {
   net_ev_usd: number;
   net_per_hour: number;
   min_viable_stake_usd: number;
-  verdict: 'FARM' | 'SELECTIVE' | 'DILUTED';
+  net_of_fees_usd: number;
+  exit_tvl_usd: number;
+  verdict: 'FARM' | 'MARGINAL' | 'SKIP';
 }
 
 export interface PeerComp {
@@ -107,6 +111,7 @@ export interface BoardRow {
   cat_peer_count: number;
   farm_economics: FarmEconomics;
   farm_steps: string[];
+  farm_plan: Array<{ when: string; tx: number }>;
   closest_peers: PeerComp[];
 }
 
@@ -181,6 +186,7 @@ export interface OddsModelSummary {
   cv_auc: number;
   wf_auc: number;
   brier: number;
+  wf_brier: number;
   naive_brier: number;
   calibration: CalibrationBucket[];
   category_rates: Record<string, { n: number; tok: number; smoothed: number }>;
@@ -196,7 +202,7 @@ export interface RadarData {
   accounting: AccountingSummary;
   value_model: ValueModelSummary;
   odds_model: OddsModelSummary;
-  farm_defaults: { stake_usd: number; airdrop_share: number; opp_apr: number };
+  farm_defaults: { stake_usd: number; airdrop_share: number; opp_apr: number; exit_drop_pct: number };
   rows: BoardRow[];
   cal_peers: Array<{
     slug: string;
@@ -208,7 +214,7 @@ export interface RadarData {
     age_days: number | null;
     chains_n: number;
   }>;
-  odds_sample: Array<[number, number, number, string, number]>;
+  odds_sample: Array<[number, number, number, string, number, number]>;
   live: LivePeerRow[];
   excluded: ExcludedRow[];
 }
@@ -220,7 +226,9 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'meridian-v1';
+export const MODEL_VERSION = 'meridian-v2';
+/** Reference stake the written farm plans are priced at. */
+export const FARM_STAKE = 10_000;
 
 const DAY_MS = 86_400_000;
 const HUBER_DELTA = 1.0;
@@ -702,12 +710,12 @@ function oddsVector(p: SnapshotProtocol, asOf: string, catLogOdds: number, inclu
   if (include.has('tvl')) f.push(Math.log(p.tvl_usd) - 17.5);
   if (include.has('age')) {
     const a = ageDays(asOf, p.listed_at);
-    f.push(Math.log1p((a ?? 365) / 90) - 1.5);
+    f.push(Math.min(6, (a ?? 365) / 365) - 2);
   }
   if (include.has('growth')) f.push(p.change_7d === null ? 0 : Math.tanh(p.change_7d / 35));
   if (include.has('cat')) f.push(catLogOdds);
   if (include.has('chains')) f.push(Math.log1p(p.chains.length) - 0.8);
-  if (include.has('noise')) f.push(noiseFeature(p.slug));
+  for (const k of include) if (k.startsWith('placebo')) f.push(noiseFeature(`${p.slug}#${k}`));
   return f;
 }
 
@@ -716,7 +724,7 @@ function evalOddsSubset(
   yAll: number[],
   asOf: string,
   names: string[],
-): { cvAuc: number; wfAuc: number; brier: number; cvScores: number[] } {
+): { cvAuc: number; wfAuc: number; brier: number; wfBrier: number; cvScores: number[] } {
   const inc = new Set(names);
   const n = univ.length;
   const cvScores = new Array<number>(n).fill(0);
@@ -762,7 +770,8 @@ function evalOddsSubset(
   });
 
   const brier = cvScores.reduce((s, pr, i) => s + (pr - yAll[i]!) ** 2, 0) / Math.max(1, n);
-  return { cvAuc: computeAuc(yAll, cvScores), wfAuc: computeAuc(yTeW, wfScores), brier, cvScores };
+  const wfBrier = wfScores.reduce((s, pr, i) => s + (pr - yTeW[i]!) ** 2, 0) / Math.max(1, wfScores.length);
+  return { cvAuc: computeAuc(yAll, cvScores), wfAuc: computeAuc(yTeW, wfScores), brier, wfBrier, cvScores };
 }
 
 /** Fit peer tokenization-rate logistic model on the clean protocol universe + 5-fold CV & Walk-Forward AUC. */
@@ -775,78 +784,71 @@ export function fitTokenOddsModel(
   const baseRate = nTok / Math.max(1, cleanUniverse.length);
   const naiveBrier = baseRate * (1 - baseRate);
 
-  const keptFeatures = ['tvl', 'age', 'growth', 'cat'];
+  const keptFeatures = ['tvl', 'age', 'growth', 'cat', 'chains'];
   const encFull = buildCategoryOddsEncoder(cleanUniverse.map((p) => p.category ?? 'Other'), yAll, CAT_PRIOR_K);
   const incFull = new Set(keptFeatures);
   const Xfull = cleanUniverse.map((p, i) => oddsVector(p, asOf, encFull.trainVal(i), incFull));
   const betaRaw = fitLogisticL2(Xfull, yAll, ODDS_L2);
   const beta = betaRaw.map(round4);
 
+  // Data-driven gate on the Brier score (a proper scoring rule): a term is kept only when it lowers
+  // Brier on BOTH the 5-fold CV and the walk-forward split (older listings fit, newer listings scored).
   const mCat = evalOddsSubset(cleanUniverse, yAll, asOf, ['cat']);
-  const mCatTvl = evalOddsSubset(cleanUniverse, yAll, asOf, ['tvl', 'cat']);
-  const mCatTvlAge = evalOddsSubset(cleanUniverse, yAll, asOf, ['tvl', 'age', 'cat']);
-  const mFull = evalOddsSubset(cleanUniverse, yAll, asOf, keptFeatures);
-  const mChains = evalOddsSubset(cleanUniverse, yAll, asOf, [...keptFeatures, 'chains']);
-  const mNoise = evalOddsSubset(cleanUniverse, yAll, asOf, [...keptFeatures, 'noise']);
-
-  const pctRate = (cat: string): string => `${Math.round((encFull.rates[cat]?.smoothed ?? baseRate) * 100)}%`;
-
+  const candidates: Array<[string, string]> = [
+    ['tvl', '+ TVL scale ln(TVL)'],
+    ['age', '+ No-token age, years (cap 6)'],
+    ['growth', '+ 7-day growth tanh(chg/35)'],
+    ['chains', '+ Chain count ln(1+n)'],
+  ];
+  const fmtAuc = (m: { cvAuc: number; wfAuc: number }): string => `AUC ${m.cvAuc.toFixed(3)} CV / ${m.wfAuc.toFixed(3)} walk-forward`;
   const ablation: AblationRow[] = [
     {
       term: 'Category base rate only',
-      cv_metric: round4(mCat.cvAuc),
-      wf_metric: round4(mCat.wfAuc),
+      cv_metric: round4(mCat.brier),
+      wf_metric: round4(mCat.wfBrier),
       cv_delta: 0,
       wf_delta: 0,
       decision: 'BASELINE',
-      note: `Smoothed sector tokenization rate (Lending ${pctRate('Lending')}, Dexs ${pctRate('Dexs')} vs Risk Curators ${pctRate('Risk Curators')}).`,
-    },
-    {
-      term: '+ TVL scale ln(TVL)',
-      cv_metric: round4(mCatTvl.cvAuc),
-      wf_metric: round4(mCatTvl.wfAuc),
-      cv_delta: round4(mCatTvl.cvAuc - mCat.cvAuc),
-      wf_delta: round4(mCatTvl.wfAuc - mCat.wfAuc),
-      decision: 'KEPT',
-      note: 'Improves both 5-fold CV AUC and walk-forward AUC.',
-    },
-    {
-      term: '+ Pre-token age ln(1+d/90)',
-      cv_metric: round4(mCatTvlAge.cvAuc),
-      wf_metric: round4(mCatTvlAge.wfAuc),
-      cv_delta: round4(mCatTvlAge.cvAuc - mCatTvl.cvAuc),
-      wf_delta: round4(mCatTvlAge.wfAuc - mCatTvl.wfAuc),
-      decision: 'KEPT',
-      note: 'Strongest cross-sectional driver (0-6m 26% vs 3y+ 86% tokenized); WF splits on date.',
-    },
-    {
-      term: '+ 7d growth tanh(chg/35)',
-      cv_metric: round4(mFull.cvAuc),
-      wf_metric: round4(mFull.wfAuc),
-      cv_delta: round4(mFull.cvAuc - mCatTvlAge.cvAuc),
-      wf_delta: round4(mFull.wfAuc - mCatTvlAge.wfAuc),
-      decision: 'KEPT',
-      note: 'Improves both 5-fold CV AUC and walk-forward AUC, lowering Brier score to ' + mFull.brier.toFixed(3) + '.',
-    },
-    {
-      term: '+ Chain count ln(1+n)',
-      cv_metric: round4(mChains.cvAuc),
-      wf_metric: round4(mChains.wfAuc),
-      cv_delta: round4(mChains.cvAuc - mFull.cvAuc),
-      wf_delta: round4(mChains.wfAuc - mFull.wfAuc),
-      decision: 'DROPPED',
-      note: 'No reliable out-of-sample AUC lift once TVL, age, growth, and sector are present.',
-    },
-    {
-      term: 'Noise control (FNV hash)',
-      cv_metric: round4(mNoise.cvAuc),
-      wf_metric: round4(mNoise.wfAuc),
-      cv_delta: round4(mNoise.cvAuc - mFull.cvAuc),
-      wf_delta: round4(mNoise.wfAuc - mFull.wfAuc),
-      decision: 'NOISE_FAIL',
-      note: 'Random hash degrades held-out AUC, confirming the ablation gate rejects noise.',
+      note: `Smoothed sector tokenization rate (Lending ${Math.round((encFull.rates['Lending']?.smoothed ?? baseRate) * 100)}%, Dexs ${Math.round((encFull.rates['Dexs']?.smoothed ?? baseRate) * 100)}%). ${fmtAuc(mCat)}.`,
     },
   ];
+  const kept = ['cat'];
+  let prev = mCat;
+  for (const [key, term] of candidates) {
+    const m = evalOddsSubset(cleanUniverse, yAll, asOf, [...kept, key]);
+    const ok = m.brier < prev.brier && m.wfBrier < prev.wfBrier;
+    ablation.push({
+      term,
+      cv_metric: round4(m.brier),
+      wf_metric: round4(m.wfBrier),
+      cv_delta: round4(m.brier - prev.brier),
+      wf_delta: round4(m.wfBrier - prev.wfBrier),
+      decision: ok ? 'KEPT' : 'DROPPED',
+      note: `${ok ? 'Lowers Brier on both tests' : 'Fails to lower Brier on both tests'}; ${fmtAuc(m)}.`,
+    });
+    if (ok) {
+      kept.push(key);
+      prev = m;
+    }
+  }
+  const mFull = prev;
+  // One random draw is itself noisy, so the placebo is five seeded hashes and its Brier the mean of the five.
+  const draws = [0, 1, 2, 3, 4].map((d) => evalOddsSubset(cleanUniverse, yAll, asOf, [...kept, `placebo${d}`]));
+  const mNoise = { brier: draws.reduce((a, m) => a + m.brier, 0) / 5, wfBrier: draws.reduce((a, m) => a + m.wfBrier, 0) / 5 };
+  const noisePass = mNoise.brier < mFull.brier && mNoise.wfBrier < mFull.wfBrier;
+  ablation.push({
+    term: 'Placebo: random hash, mean of 5',
+    cv_metric: round4(mNoise.brier),
+    wf_metric: round4(mNoise.wfBrier),
+    cv_delta: round4(mNoise.brier - mFull.brier),
+    wf_delta: round4(mNoise.wfBrier - mFull.wfBrier),
+    decision: noisePass ? 'KEPT' : 'NOISE_FAIL',
+    note: noisePass ? 'WARNING: the placebo passed the gate.' : 'Placebo fails to lower Brier on both tests, so the gate rejects noise.',
+  });
+  const order = ['tvl', 'age', 'growth', 'cat', 'chains'];
+  if (kept.length !== order.length || !order.every((k) => kept.includes(k))) {
+    throw new Error(`odds gate kept [${kept.join(', ')}]; the dashboard refit expects [${order.join(', ')}]`);
+  }
 
   // Calibration buckets (quartiles of out-of-fold predicted odds)
   const pairs = mFull.cvScores.map((pr, i) => ({ pr, y: yAll[i]! })).sort((a, b) => a.pr - b.pr);
@@ -876,7 +878,7 @@ export function fitTokenOddsModel(
   return {
     summary: {
       beta,
-      feature_names: ['intercept', 'ln(TVL)-17.5', 'ln(1+age/90)-1.5', 'tanh(7d/35)', 'cat_log_odds'],
+      feature_names: ['intercept', 'ln(TVL)-17.5', 'min(6,age_years)-2', 'tanh(7d/35)', 'cat_log_odds', 'ln(1+chains)-0.8'],
       l2: ODDS_L2,
       k_prior: CAT_PRIOR_K,
       n_clean: cleanUniverse.length,
@@ -885,6 +887,7 @@ export function fitTokenOddsModel(
       cv_auc: round4(mFull.cvAuc),
       wf_auc: round4(mFull.wfAuc),
       brier: round4(mFull.brier),
+      wf_brier: round4(mFull.wfBrier),
       naive_brier: round4(naiveBrier),
       calibration,
       category_rates: encFull.rates,
@@ -943,9 +946,10 @@ export function computeFarmEconomics(
   p: SnapshotProtocol,
   age: number | null,
   impliedUsd: number,
-  stakeUsd = 1000,
+  stakeUsd = 10000,
   airdropShare = 0.05,
   oppApr = 0.05,
+  exitDropPct = -15,
 ): FarmEconomics {
   const chain = p.chains.length > 0 ? p.chains[0]! : 'Ethereum';
   const holdDays = holdDaysFor(age);
@@ -966,10 +970,13 @@ export function computeFarmEconomics(
   const netRate = yieldRate - oppRate;
   const minViable = netRate > 0.0001 ? Math.ceil(gasCost / netRate) : 999_999_999;
 
-  let verdict: 'FARM' | 'SELECTIVE' | 'DILUTED';
+  // FARM: >= $5 after gas AND the 5% carry, and >= $3 per hands-on hour. MARGINAL: the modelled drop covers gas
+  // but not the carry. SKIP: it does not even cover gas at this stake.
+  const netOfFees = round2(grossDrop - gasCost);
+  let verdict: 'FARM' | 'MARGINAL' | 'SKIP';
   if (netEv >= 5 && netPerHour >= 3) verdict = 'FARM';
-  else if (netEv > -5 && minViable <= 25_000) verdict = 'SELECTIVE';
-  else verdict = 'DILUTED';
+  else if (netOfFees > 0) verdict = 'MARGINAL';
+  else verdict = 'SKIP';
 
   return {
     stake_usd: stakeUsd,
@@ -987,6 +994,8 @@ export function computeFarmEconomics(
     net_ev_usd: netEv,
     net_per_hour: netPerHour,
     min_viable_stake_usd: minViable,
+    net_of_fees_usd: netOfFees,
+    exit_tvl_usd: Math.round(p.tvl_usd * (1 + exitDropPct / 100)),
     verdict,
   };
 }
@@ -1056,62 +1065,79 @@ function categoryPrimaryAction(p: SnapshotProtocol, stake: number, chain: string
 }
 
 /** 7 concrete, costed, time-budgeted farm steps derived strictly from snapshot fields. */
-export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics): FarmStepDetail[] {
+export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics, exitDropPct: number): FarmStepDetail[] {
   const gas = stepGasBreakdown(econ.chain, econ.weeks);
   const { primary, secondary } = categoryPrimaryAction(p, econ.stake_usd, econ.chain);
   const poolPct = Math.round(econ.airdrop_share * 100);
+  const st = `$${econ.stake_usd.toLocaleString('en-US')}`;
   const minStakeNote =
-    econ.verdict === 'DILUTED'
-      ? `Note: at $${econ.stake_usd.toLocaleString('en-US')} this $${(p.tvl_usd / 1e6).toFixed(0)}M TVL pool is diluted (min viable ~$${econ.min_viable_stake_usd >= 1e8 ? '100M+' : econ.min_viable_stake_usd.toLocaleString('en-US')}); only proceed if already deploying base yield.`
-      : `At $${econ.stake_usd.toLocaleString('en-US')} stake, pro-rata ${poolPct}% pool EV is ~$${econ.gross_drop_usd.toFixed(2)} gross vs $${econ.total_cost_usd.toFixed(2)} all-in cost.`;
-
-  const raw: Array<{ phase: string; action: string; cost: string; time: string }> = [
+    econ.verdict === 'FARM'
+      ? `At ${st}, a ${poolPct}% drop pool pays ~$${econ.gross_drop_usd.toFixed(2)} against $${econ.total_cost_usd.toFixed(2)} gas and carry.`
+      : econ.verdict === 'MARGINAL'
+        ? `At ${st} the modelled ~$${econ.gross_drop_usd.toFixed(2)} covers gas but not the $${econ.opp_cost_usd.toFixed(2)} carry; hold only capital you would park in this protocol anyway.`
+        : `At ${st} the modelled ~$${econ.gross_drop_usd.toFixed(2)} does not cover gas on this $${(p.tvl_usd / 1e6).toFixed(0)}M TVL pool; skip unless you already hold the position.`;
+  const exitNote = `Exit trigger: stop adding and unwind if TVL prints below $${econ.exit_tvl_usd.toLocaleString('en-US')} (${exitDropPct.toFixed(1)}%, the snapshot's 5th-percentile weekly TVL change).`;
+  const raw: Array<{ phase: string; action: string; cost: string; time: string; when: string; tx: number }> = [
     {
       phase: '1. Setup & Funding',
       action: `Isolate a dedicated wallet for ${p.name}, fund it on ${econ.chain} with $${econ.stake_usd.toLocaleString('en-US')} plus a gas buffer, and verify the official contract address.`,
       cost: `~$${gas.step1.toFixed(2)} gas on ${econ.chain}`,
       time: '10 min',
+      when: 'Day 1',
+      tx: 1,
     },
     {
       phase: '2. Core Position',
       action: primary,
       cost: `$${econ.stake_usd.toLocaleString('en-US')} capital + ~$${gas.step2.toFixed(2)} gas`,
       time: '15 min',
+      when: 'Day 1',
+      tx: 2,
     },
     {
       phase: '3. Depth Signal',
       action: secondary,
       cost: `~$${gas.step3.toFixed(2)} execution gas + minimal spread`,
       time: '10 min',
+      when: 'Day 1-2',
+      tx: 2,
     },
     {
       phase: '4. Weekly Cadence',
-      action: `Run one qualifying touchpoint on ${p.name} (${econ.chain}) each week for ${econ.weeks} weeks—compound yield, adjust collateral, or execute one small swap.`,
+      action: `Run one qualifying touchpoint on ${p.name} (${econ.chain}) each week for ${econ.weeks} weeks: compound yield, adjust collateral, or execute one small swap. ${exitNote}`,
       cost: `~$${gas.step4.toFixed(2)} total gas (${econ.weeks} wks)`,
       time: `8 min/week (${econ.weeks * 8} min total)`,
+      when: `Weekly ×${econ.weeks}`,
+      tx: econ.weeks,
     },
     {
       phase: '5. Hold Window',
       action: `Maintain the $${econ.stake_usd.toLocaleString('en-US')} ${p.name} position across at least ${econ.hold_days} days to capture multiple snapshot epochs. ${minStakeNote}`,
       cost: `~$${econ.opp_cost_usd.toFixed(2)} capital opp cost at 5% APR`,
       time: `${econ.hold_days} days passive hold`,
+      when: `Days 1-${econ.hold_days}`,
+      tx: 0,
     },
     {
       phase: '6. Snapshot Audit',
       action: `Verify accrued points, TVL-hour balance, and eligibility on ${p.name}'s official dashboard before reducing size; never sign blind permit approvals.`,
       cost: '$0.00 (read-only verification)',
       time: '10 min',
+      when: `Day ${econ.hold_days}`,
+      tx: 0,
     },
     {
       phase: '7. Claim & Unwind',
       action: `Withdraw principal from ${p.name} on ${econ.chain}, revoke lingering token allowances, and reconcile realized airdrop proceeds against $${econ.total_cost_usd.toFixed(2)} all-in cost.`,
       cost: `~$${gas.step7.toFixed(2)} unwind & revoke gas`,
       time: '10 min',
+      when: `Day ${econ.hold_days}`,
+      tx: 2,
     },
   ];
 
   return raw.map((s) => {
-    let text = `${s.action} Cost: ${s.cost}. Time: ${s.time}.`;
+    let text = `${s.when}: ${s.action} Cost: ${s.cost}. Time: ${s.time}. Tx: ${s.tx}.`;
     if (text.length > 595) text = `${text.slice(0, 591)}...`;
     return { ...s, text };
   });
@@ -1311,6 +1337,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     bootBetas.push([bb[0]!, bb[1]!]);
   }
 
+  // Exit trigger: the snapshot's own 5th-percentile weekly TVL change, across every protocol that reports one.
+  const weekly = sortedProtos.map((p) => p.change_7d).filter((c): c is number => c !== null).sort((a, b) => a - b);
+  const exitDropPct = Math.round(quantileSorted(weekly, 0.05) * 10) / 10;
+
   const preScored = candidates.map((p) => {
     const age = ageDays(snapshot.as_of, p.listed_at);
     const condVal = Math.exp(b0 + b1 * Math.log(p.tvl_usd));
@@ -1338,8 +1368,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const rSamples = rankSamples.get(s.p.slug)!.slice().sort((a, b) => a - b);
     const rankLo = Math.min(i + 1, quantileSorted(rSamples, 0.1));
     const rankHi = Math.max(i + 1, quantileSorted(rSamples, 0.9));
-    const econ = computeFarmEconomics(s.p, s.age, s.implied, 1000, 0.05, 0.05);
-    const steps = buildFarmSteps(s.p, econ);
+    const econ = computeFarmEconomics(s.p, s.age, s.implied, FARM_STAKE, 0.05, 0.05, exitDropPct);
+    const steps = buildFarmSteps(s.p, econ, exitDropPct);
     const catKey = s.p.category ?? 'Other';
     const catStat = oddsModel.category_rates[catKey] ?? { n: 0, tok: 0, smoothed: oddsModel.base_rate };
     const peersInCat = (liveByCat.get(catKey) ?? calPeers.map((cp) => ({
@@ -1381,6 +1411,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       cat_peer_count: catStat.n,
       farm_economics: econ,
       farm_steps: steps.map((st) => st.text),
+      farm_plan: steps.map((st) => ({ when: st.when, tx: st.tx })),
       closest_peers: peersInCat,
     };
   });
@@ -1431,7 +1462,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     accounting,
     value_model: valueModel,
     odds_model: oddsModel,
-    farm_defaults: { stake_usd: 1000, airdrop_share: 0.05, opp_apr: 0.05 },
+    farm_defaults: { stake_usd: FARM_STAKE, airdrop_share: 0.05, opp_apr: 0.05, exit_drop_pct: exitDropPct },
     rows: board,
     cal_peers: calPeers.map((p) => ({
       slug: p.slug,
@@ -1449,6 +1480,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       p.change_7d ?? 0,
       p.category ?? 'Other',
       isPreToken(p) ? 0 : 1,
+      p.chains.length,
     ]),
     live: liveRows,
     excluded,

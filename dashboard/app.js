@@ -24,7 +24,7 @@
   };
   const fmtStake = (n) => `$${Number(n).toLocaleString('en-US')}`;
   const fmtPct = (n, signed) => (n == null || !isFinite(n) ? 'n/a' : `${signed && n > 0 ? '+' : ''}${n.toFixed(1)}%`);
-  const fmtAge = (d) => (d == null ? 'unlisted' : d >= 365 ? `${(d / 365).toFixed(1)}y` : `${Math.max(0, Math.round(d))}d`);
+  const fmtAge = (d) => (d == null ? 'no date' : d >= 365 ? `${(d / 365).toFixed(1)}y` : `${Math.max(0, Math.round(d))}d`);
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   const sigmoid = (z) => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
 
@@ -95,9 +95,9 @@
       const pr = Math.min(0.98, Math.max(0.02, ((omitY != null ? st.tok - omitY : st.tok) + kPrior * base) / ((omitY != null ? st.n - 1 : st.n) + kPrior)));
       return Math.log(pr / (1 - pr));
     };
-    const X = sample.map((s) => [1, Math.log(s[0]) - 17.5, Math.log(1 + (s[1] < 0 ? 365 : s[1]) / 90) - 1.5, Math.tanh(s[2] / 35), catLO(s[3], s[4])]);
+    const X = sample.map((s) => [1, Math.log(s[0]) - 17.5, Math.min(6, (s[1] < 0 ? 365 : s[1]) / 365) - 2, Math.tanh(s[2] / 35), catLO(s[3], s[4]), Math.log1p(s[5]) - 0.8]);
     const y = sample.map((s) => s[4]);
-    const p = 5, beta = new Array(p).fill(0);
+    const p = 6, beta = new Array(p).fill(0);
     for (let it = 0; it < 35; it++) {
       const H = Array.from({ length: p }, () => new Array(p).fill(0)), g = new Array(p).fill(0);
       for (let i = 0; i < n; i++) {
@@ -126,7 +126,8 @@
     return h.toString(16).padStart(8, '0');
   }
 
-  const oddsX = (r) => [1, Math.log(r.tvl_usd) - 17.5, Math.log(1 + (r.age_days ?? 365) / 90) - 1.5, r.change_7d == null ? 0 : Math.tanh(r.change_7d / 35)];
+  // Same feature order as lib/model.ts oddsVector: 1, TVL, no-token age (years, cap 6), 7-day growth, category, chain count.
+  const oddsX = (r, catLO) => [1, Math.log(r.tvl_usd) - 17.5, Math.min(6, (r.age_days ?? 365) / 365) - 2, r.change_7d == null ? 0 : Math.tanh(r.change_7d / 35), catLO(r.category || 'Other'), Math.log1p(r.chains.length) - 0.8];
 
   function verifyBoardIntegrity() {
     const vm = DATA.value_model, om = DATA.odds_model, rows = DATA.rows;
@@ -136,7 +137,7 @@
     let drift = 0, ordered = true;
     rows.forEach((r, i) => {
       const cond = Math.exp(b0 + b1 * Math.log(r.tvl_usd));
-      const x = [...oddsX(r), oddsFit.catLO(r.category || 'Other')];
+      const x = oddsX(r, oddsFit.catLO);
       const pr = sigmoid(x.reduce((s, v, j) => s + v * oddsFit.beta[j], 0));
       if (Math.abs(Math.max(1, Math.round(cond * pr)) - r.implied_value_usd) > 2) drift++;
       if (r.rank !== i + 1 || (i > 0 && r.implied_value_usd > rows[i - 1].implied_value_usd)) ordered = false;
@@ -174,8 +175,10 @@
     const netHr = r2(netEv / Math.max(0.25, activeHours));
     const netRate = (airdropShare * impliedUsd) / Math.max(1, row.tvl_usd) - DATA.farm_defaults.opp_apr * (fe.hold_days / 365);
     const minStake = netRate > 0.0001 ? Math.ceil(gasCost / netRate) : 999999999;
-    const verdict = netEv >= 5 && netHr >= 3 ? 'FARM' : (netEv > -5 && minStake <= 25000 ? 'SELECTIVE' : 'DILUTED');
-    return { chain, gasLabel: gas.label, hold: fe.hold_days, weeks: fe.weeks, activeHours, gasCost, oppCost, totalCost, grossDrop, netEv, netHr, minStake, verdict };
+    // Same rule as lib/model.ts: FARM pays gas and carry with >= $5 and >= $3/hour; MARGINAL covers gas only; SKIP does not.
+    const feesNet = r2(grossDrop - gasCost);
+    const verdict = netEv >= 5 && netHr >= 3 ? 'FARM' : feesNet > 0 ? 'MARGINAL' : 'SKIP';
+    return { chain, gasLabel: gas.label, hold: fe.hold_days, weeks: fe.weeks, activeHours, gasCost, oppCost, totalCost, grossDrop, feesNet, netEv, netHr, minStake, verdict };
   }
 
   function liveRowMetrics(row) {
@@ -300,14 +303,13 @@
     );
   }
 
-  // Term-by-term held-out table: a term is kept only when it lowers the held-out miss (value) or lifts AUC (odds).
-  function termTable(rows, lowerBetter, c1, c2) {
-    const fmt = (v) => (lowerBetter ? `×${v.toFixed(2)}` : v.toFixed(3));
+  // Term-by-term held-out table (lower is better in both): median miss for the value curve, Brier for the odds.
+  function termTable(rows, fmt, c1, c2) {
     const tag = (r) => {
       if (r.decision === 'BASELINE') return ['base', 'baseline'];
       if (r.decision === 'NOISE_FAIL') return ['noise', 'placebo rejected'];
       if (r.decision === 'DROPPED') return ['dropped', 'not kept'];
-      return (lowerBetter ? r.wf_delta > 0 : r.wf_delta < 0) ? ['selective', 'kept · CV only'] : ['kept', 'kept'];
+      return r.wf_delta > 0 ? ['selective', 'kept · CV only'] : ['kept', 'kept'];
     };
     return el('table', { class: 'mini' },
       el('thead', null, el('tr', null, el('th', { text: 'Term, added in order' }), el('th', { class: 'right', text: c1 }), el('th', { class: 'right', text: c2 }), el('th', { class: 'right', text: '' }))),
@@ -338,12 +340,12 @@
       el('div', { class: 'kpis' },
         kpi('Out-of-sample miss', `×${vm.wf_med_mult.toFixed(2)}`, `walk-forward median · flat 0.25×TVL ×${vm.starter_wf_med.toFixed(2)} · leave-one-out ×${vm.loo_med_mult.toFixed(2)} vs ×${vm.starter_loo_med.toFixed(2)}`),
         kpi('Range honesty', `${Math.round(vm.cov50 * 100)}% / ${Math.round(vm.cov80 * 100)}%`, 'of held-out caps inside the printed P25–P75 / P10–P90 bands (stated 50% / 80%)'),
-        kpi('Token odds', `AUC ${om.cv_auc.toFixed(3)}`, `5-fold CV · walk-forward ${om.wf_auc.toFixed(3)} · Brier ${om.brier.toFixed(3)} vs base ${om.naive_brier.toFixed(3)}`),
+        kpi('Token odds · Brier', `${om.brier.toFixed(3)} / ${om.wf_brier.toFixed(3)}`, `CV / walk-forward vs ${om.naive_brier.toFixed(3)} base rate · AUC ${om.cv_auc.toFixed(3)} / ${om.wf_auc.toFixed(3)}`),
         kpi('Terms survived', `${keptOf(vm.ablation)} · ${keptOf(om.ablation)}`, 'value · odds candidates; placebo rejected in both'),
-        kpi('Worth farming', `${farmN} of ${acc.ranked}`, `FARM at ${fmtStake(state.stake)}, ${Math.round(state.airdrop * 100)}% drop pool, net of gas + 5% carry`),
+        kpi('Worth farming', `${farmN} of ${acc.ranked}`, `FARM at ${fmtStake(state.stake)} and a ${Math.round(state.airdrop * 100)}% drop pool: pays gas and the 5% carry`),
         kpi('Watchlist covered', `${I.wl} / ${acc.watchlist}`, `+${acc.offlist} off-list above the floor, +${acc.early} early below it`),
       ),
-      filtering ? null : el('p', { class: 'thesis', html: `<b>Implied value = value if a token launches × token odds.</b> Value if it launches comes from TVL on a size curve fitted to ${vm.n_cal} traded peers; token odds come from TVL, <b>no-token age</b>, <b>7-day growth</b> and category, fitted on ${om.n_clean} peers. All three snapshot signals price every row; no protocol name is hard-coded. Big vaults top the value ranking but dilute a farmer — the best $/hr is in the early rows.` }),
+      filtering ? null : el('p', { class: 'thesis', html: `<b>Implied value = value if a token launches × token odds.</b> Value if it launches comes from TVL on a size curve fitted to ${vm.n_cal} traded peers; token odds come from TVL, <b>no-token age</b>, <b>7-day growth</b>, category and chain count, fitted on ${om.n_clean} peers. All three snapshot signals price every row; no protocol name is hard-coded. Big vaults top the value ranking but a farmer's share there barely covers gas (MARGINAL); the best $/hr is in the early rows (FARM).` }),
       filtering ? null : el('div', { class: 'cover-grid' },
         el('div', { class: 'card pad' },
           el('div', { class: 'eyebrow', text: 'Protocol accounting · every protocol in exactly one group' }),
@@ -366,13 +368,13 @@
       filtering ? el('p', { class: 'note', text: 'Evidence panels fold away while a filter is on; Reset brings them back.' }) : el('div', { class: 'evid-grid' },
         el('div', { class: 'card pad' },
           el('div', { class: 'eyebrow', text: 'Value if it launches · held-out median miss (lower is better)' }),
-          termTable(vm.ablation, true, 'Leave-one-out', 'Walk-fwd'),
+          termTable(vm.ablation, (v) => `×${v.toFixed(2)}`, 'Leave-one-out', 'Walk-fwd'),
           el('p', { class: 'note', text: `Fitted on ${vm.n_cal} traded non-CEX peers. 7-day growth and age do not price a cap better, so they move the odds, not the cap.` }),
         ),
         el('div', { class: 'card pad' },
-          el('div', { class: 'eyebrow', text: 'Token odds · held-out AUC (higher is better)' }),
-          termTable(om.ablation, false, '5-fold CV', 'Walk-fwd'),
-          el('p', { class: 'note', text: `${om.n_clean} protocols, ${om.n_tokenized} record a token. Age lifts CV AUC but not the date split, where age and listing date are the same axis.` }),
+          el('div', { class: 'eyebrow', text: 'Token odds · held-out Brier (lower is better)' }),
+          termTable(om.ablation, (v) => v.toFixed(4), '5-fold CV', 'Walk-fwd'),
+          el('p', { class: 'note', text: `${om.n_clean} protocols, ${om.n_tokenized} record a token. Kept only if Brier falls on both the 5-fold CV and the walk-forward split (older listings fit, newer scored); the placebo is the mean of 5 random hashes.` }),
         ),
         el('div', { class: 'card pad' },
           el('div', { class: 'eyebrow', text: 'Is the printed range honest?' }),
@@ -384,7 +386,7 @@
             ),
           ),
           el('div', { class: 'formula', text: `ln cap = ${I.b0.toFixed(3)} + ${I.b1.toFixed(3)}·ln TVL (Huber, δ=${vm.delta})` }),
-          el('div', { class: 'formula', text: `logit odds = ${I.oddsFit.beta.map((b) => b.toFixed(2)).join(' | ')} (1, TVL, age, 7d, category)` }),
+          el('div', { class: 'formula', text: `logit odds = ${I.oddsFit.beta.map((b) => b.toFixed(2)).join(' | ')} (1, TVL, age, 7d, category, chains)` }),
           el('p', { class: 'note', text: 'Both refitted here from the embedded peers by fitHuberIRLS and fitLogisticL2; a band of ×13 between P25 and P75 is what the snapshot supports, so every row shows it.' }),
         ),
       ),
@@ -418,7 +420,7 @@
       el('span', { class: 'spacer' }),
       el('div', { class: 'econ-controls' },
         el('label', { text: 'Farm Stake' }),
-        mkSel('Reference farm capital', [500, 1000, 2500, 5000, 25000].map((v) => [String(v), fmtStake(v)]), state.stake, (v) => { state.stake = Number(v); writeHash(); render(); }),
+        mkSel('Reference farm capital', [1000, 5000, 10000, 25000, 50000].map((v) => [String(v), fmtStake(v)]), state.stake, (v) => { state.stake = Number(v); writeHash(); render(); }),
         el('label', { text: 'Drop Pool' }),
         mkSel('Airdrop pool share', [0.03, 0.05, 0.08, 0.10].map((v) => [String(v), `${Math.round(v * 100)}%`]), state.airdrop, (v) => { state.airdrop = Number(v); render(); }),
         (state.slopeAdj !== 0 || state.oddsPower !== 1) ? el('span', { class: 'pill warn', text: 'Sandbox Active' }) : null,
@@ -440,7 +442,7 @@
         mkSel('Scope filter', [['all', `All tiers (${acc.ranked})`], ['watchlist', `Watchlist (${acc.watchlist})`], ['offlist', `Off-list ≥$50M (${acc.offlist})`], ['early', `Early <$50M (${acc.early})`]], state.scope, (v) => { state.scope = v; writeHash(); render(); }),
         mkSel('Category filter', [['all', 'All categories'], ...cats.map((c) => [c, c])], state.category, (v) => { state.category = v; writeHash(); render(); }),
         mkSel('Chain filter', [['all', 'All chains'], ...chains.slice(0, 30).map((c) => [c, `${c} (${cc[c]})`])], state.chain, (v) => { state.chain = v; writeHash(); render(); }),
-        mkSel('Verdict filter', [['all', 'All verdicts'], ['FARM', 'FARM (Positive $/hr)'], ['SELECTIVE', 'SELECTIVE'], ['DILUTED', 'DILUTED']], state.verdict, (v) => { state.verdict = v; writeHash(); render(); }),
+        mkSel('Verdict filter', [['all', 'All verdicts'], ['FARM', 'FARM: pays gas + carry'], ['MARGINAL', 'MARGINAL: pays gas only'], ['SKIP', 'SKIP: below gas']], state.verdict, (v) => { state.verdict = v; writeHash(); render(); }),
         el('button', {
           type: 'button', class: 'chip', 'aria-pressed': state.scope === 'early' && state.verdict === 'FARM' ? 'true' : 'false', text: 'Actionable Early',
           onclick: () => {
@@ -450,7 +452,7 @@
           },
         }),
         el('button', {
-          type: 'button', class: 'chip', 'aria-pressed': state.category === 'Lending' ? 'true' : 'false', text: `Lending (${lendPct}% odds)`,
+          type: 'button', class: 'chip', 'aria-pressed': state.category === 'Lending' ? 'true' : 'false', title: 'Lending is the category where the most peers record a token', text: `Lending: ${lendPct}% of peers tokened`,
           onclick: () => { state.category = state.category === 'Lending' ? 'all' : 'Lending'; writeHash(); render(); },
         }),
         hasF ? el('button', {
@@ -482,9 +484,8 @@
 
     const tbody = el('tbody', null, list.map((x) => {
       const r = x.raw, m = x.m, ec = m.econ;
-      const vCls = ec.verdict === 'FARM' ? 'farm' : ec.verdict === 'SELECTIVE' ? 'selective' : 'diluted';
+      const vCls = ec.verdict.toLowerCase();
       const chgCls = r.change_7d == null ? 'dim' : r.change_7d >= 0 ? 'pos' : 'neg';
-      const evCls = ec.netEv >= 5 ? 'pos' : ec.netEv < 0 ? 'neg' : '';
       const chainMeta = r.chains?.length ? r.chains.slice(0, 2).join(', ') + (r.chains.length > 2 ? ` +${r.chains.length - 2}` : '') : 'Unlisted';
       return el('tr', {
         class: 'clickable', 'data-selected': state.selected === r.slug ? 'true' : 'false', tabindex: '0',
@@ -502,7 +503,7 @@
         el('td', { class: 'right num', text: fmtUsd(m.cond) }),
         el('td', { class: 'right' }, el('div', { class: 'odds-wrap' }, el('span', { class: 'mini-bar', 'aria-hidden': 'true' }, el('i', { style: `width:${Math.round(m.odds * 100)}%` })), el('span', { class: 'num', text: `${Math.round(m.odds * 100)}%` }))),
         el('td', { class: 'right' }, el('div', { class: 'implied-cell' }, el('span', { class: 'val-bar', 'aria-hidden': 'true' }, el('i', { style: `width:${Math.max(4, Math.round((m.implied / maxImp) * 100))}%` })), el('strong', { class: 'num', text: fmtUsd(m.implied) })), el('div', { class: 'ev-sub', text: `${fmtUsd(r.cond_p25_usd * m.odds)}–${fmtUsd(r.cond_p75_usd * m.odds)}` })),
-        el('td', { class: 'right' }, el('div', { class: 'ev-cell' }, el('span', { class: `num ${evCls}`, text: `${ec.netEv >= 0 ? '+' : ''}${fmtUsd(ec.netEv)}` }), el('span', { class: 'ev-sub', text: `${ec.netHr >= 0 ? '+' : ''}${fmtUsd(ec.netHr)}/hr · ${ec.gasLabel}` }))),
+        el('td', { class: 'right' }, el('div', { class: 'ev-cell' }, el('span', { class: `num ${ec.feesNet > 0 ? 'pos' : 'neg'}`, text: `${ec.feesNet >= 0 ? '+' : ''}${fmtUsd(ec.feesNet)}` }), el('span', { class: 'ev-sub', text: `after carry ${ec.netEv >= 0 ? '+' : ''}${fmtUsd(ec.netEv)} · ${fmtUsd(ec.netHr)}/hr` }))),
         el('td', { class: 'right' }, el('span', { class: `badge ${vCls}`, text: ec.verdict })),
       );
     }));
@@ -511,7 +512,7 @@
       el('thead', null, el('tr', null,
         thSort('rank', 'Rank', false), thSort('name', 'Protocol', false), thSort('tvl', 'TVL', true),
         thSort('chg', '7-day', true), thSort('age', 'No-token age', true), thSort('cond', 'If it launches', true),
-        thSort('odds', 'Token odds', true), thSort('implied', 'Implied value · P25–P75', true), thSort('hr', 'Net · per hour', true),
+        thSort('odds', 'Token odds', true), thSort('implied', 'Implied value · P25–P75', true), thSort('hr', 'Net of gas · after carry', true),
         el('th', { scope: 'col', class: 'right', text: 'Verdict' }),
       )),
       tbody,
@@ -574,13 +575,13 @@
         el('h2', { text: '1. Conditional Value Model — Two-Test Ablation' }),
         el('p', { class: 'sub', text: `Huber IRLS (delta=${vm.delta}, ridge=${vm.ridge}) fitted on n=${vm.n_cal} live non-CEX peers. Terms survive only if they improve held-out LOO and Walk-Forward error.` }),
         el('div', { class: 'formula-inline', text: `ln(CondValue) = ${vm.beta[0].toFixed(4)} + ${vm.beta[1].toFixed(4)}·ln(TVL) | P25..P75 = ${vm.resid_mults.p25.toFixed(2)}x..${vm.resid_mults.p75.toFixed(2)}x` }),
-        termTable(vm.ablation, true, 'LOO Med', 'WF Med'),
+        termTable(vm.ablation, (v) => `×${v.toFixed(2)}`, 'LOO Med', 'WF Med'),
       ),
       el('section', { class: 'card val-panel' },
         el('h2', { text: '2. Peer Tokenization Odds — Two-Test Ablation' }),
         el('p', { class: 'sub', text: `L2 logistic regression (lambda=${om.l2}) on n=${om.n_clean} clean protocols (${om.n_tokenized} tokenized), with leak-free out-of-fold category encoding.` }),
         el('div', { class: 'formula-inline', text: `logit(PeerOdds) = [${om.beta.map((b) => b.toFixed(3)).join(', ')}] (int, TVL, age, 7d, cat)` }),
-        termTable(om.ablation, false, '5f CV AUC', 'WF AUC'),
+        termTable(om.ablation, (v) => v.toFixed(4), 'CV Brier', 'WF Brier'),
         el('h3', { text: 'Out-of-Fold Calibration Quartiles' }),
         el('table', null,
           el('thead', null, el('tr', null, el('th', { text: 'Bucket' }), el('th', { class: 'right', text: 'n' }), el('th', { class: 'right', text: 'Predicted' }), el('th', { class: 'right', text: 'Observed' }))),
@@ -630,21 +631,22 @@
     state.selected = slug;
     writeHash();
     const m = liveRowMetrics(row), ec = m.econ, fe = row.farm_economics, I = INTEGRITY;
-    const vCls = ec.verdict === 'FARM' ? 'farm' : ec.verdict === 'SELECTIVE' ? 'selective' : 'diluted';
+    const vCls = ec.verdict.toLowerCase();
     const scopeTxt = { watchlist: 'WATCHLIST', offlist: 'OFF-LIST ≥$50M', early: 'EARLY <$50M' }[row.scope];
     const cond = Math.exp(I.b0 + I.b1 * Math.log(row.tvl_usd));
-    const xs = [...oddsX(row), I.oddsFit.catLO(row.category || 'Other')], bs = I.oddsFit.beta;
+    const xs = oddsX(row, I.oddsFit.catLO), bs = I.oddsFit.beta;
     const contrib = xs.map((v, j) => v * bs[j]), z = contrib.reduce((a, c) => a + c, 0), pr = sigmoid(z);
     const sg = (v) => `${v >= 0 ? '+' : '−'}${Math.abs(v).toFixed(2)}`;
-    const ageTxt = row.age_days == null ? 'not listed (read as 1y)' : `${row.age_days} days with no token`;
+    const ageTxt = row.age_days == null ? 'no listing date (read as 1y)' : `${row.age_days} days with no token`;
     const how = [
       ['TVL', '', fmtUsd(row.tvl_usd), 'snapshot figure'],
       ['Size curve', `×${(cond / row.tvl_usd).toFixed(3)}`, fmtUsd(cond), `ln cap = ${I.b0.toFixed(2)} + ${I.b1.toFixed(3)}·ln TVL · P25–P75 ${fmtUsd(row.cond_p25_usd)}–${fmtUsd(row.cond_p75_usd)}`],
       ['Odds: intercept', sg(contrib[0]), '', 'logit, from the fit'],
       ['Odds: TVL', sg(contrib[1]), '', `ln TVL − 17.5 = ${xs[1].toFixed(2)}`],
-      ['Odds: no-token age', sg(contrib[2]), '', ageTxt],
+      ['Odds: no-token age', sg(contrib[2]), '', `${ageTxt} → min(6, years) − 2 = ${xs[2].toFixed(2)}`],
       ['Odds: 7-day growth', sg(contrib[3]), '', `${fmtPct(row.change_7d, true)} → tanh(chg/35) = ${xs[3].toFixed(2)}`],
       ['Odds: category', sg(contrib[4]), '', `${row.category || 'Other'}: ${(row.cat_token_rate * 100).toFixed(0)}% of ${row.cat_peer_count} peers record a token`],
+      ['Odds: chain count', sg(contrib[5]), '', `${row.chains.length} chain${row.chains.length === 1 ? '' : 's'} → ln(1+n) − 0.8 = ${xs[5].toFixed(2)}`],
       ['= Token odds', `logit ${sg(z)}`, `${(pr * 100).toFixed(1)}%`, 'sigmoid of the sum'],
       ['= Implied value', `×${pr.toFixed(3)}`, fmtUsd(Math.round(cond * pr)), `board.json says ${fmtUsd(row.implied_value_usd)} · rank ${row.rank} (bootstrap ${row.rank_range[0]}–${row.rank_range[1]})`],
     ];
@@ -657,8 +659,9 @@
       })))),
     );
     const steps = row.farm_steps.map((st) => {
-      const ci = st.indexOf(' Cost: '), ti = st.indexOf(' Time: ');
-      return [ci >= 0 ? st.slice(0, ci) : st, ci >= 0 && ti > ci ? st.slice(ci + 7, ti - 1) : '', ti >= 0 ? st.slice(ti + 7).replace(/\.$/, '') : ''];
+      // Each board.json step reads "<when>: <action> Cost: <c>. Time: <t>. Tx: <n>."
+      const ci = st.indexOf(' Cost: '), ti = st.indexOf(' Time: '), xi = st.indexOf(' Tx: ');
+      return [st.slice(st.indexOf(': ') + 2, ci), st.slice(ci + 7, ti - 1), st.slice(ti + 7, xi - 1)];
     });
     const block = (title, sub, ...kids) => el('section', { class: 'card pad' }, el('div', { class: 'eyebrow', text: title }), sub ? el('h3', { text: sub }) : null, ...kids);
 
@@ -675,7 +678,7 @@
           el('span', { class: 'kpi-sub', text: `if it launches ${fmtUsd(m.cond)} × odds ${(m.odds * 100).toFixed(0)}% · P10–P90 ${fmtUsd(row.cond_p10_usd * m.odds)}–${fmtUsd(row.cond_p90_usd * m.odds)}` })),
       ),
       el('div', { class: 'detail-grid' },
-        block('How the figure is made', 'TVL → size curve → token odds from age, 7-day growth, category',
+        block('How the figure is made', 'TVL → size curve → token odds from TVL, age, 7-day growth, category, chains',
           el('table', { class: 'mini how' },
             el('thead', null, el('tr', null, el('th', { text: 'Step' }), el('th', { class: 'right', text: 'Effect' }), el('th', { class: 'right', text: 'Running' }), el('th', { text: 'Evidence' }))),
             el('tbody', null, how.map(([a, b, c, d]) => el('tr', { class: a[0] === '=' ? 'tot' : '' }, el('td', { text: a }), el('td', { class: 'right num', text: b }), el('td', { class: 'right num', text: c }), el('td', { class: 'dim', text: d })))),
@@ -692,17 +695,17 @@
         block('On the size curve', `Fitted cap against the ${DATA.cal_peers.length} priced comps`, el('div', { html: sizeCurveSvg(row, m.cond, m.implied) })),
         block('Farm verdict', `${ec.verdict} at ${fmtStake(state.stake)} and a ${Math.round(state.airdrop * 100)}% drop pool`,
           el('table', { class: 'mini' },
-            el('thead', null, el('tr', null, ['At risk', 'Your share of drop', 'Gas', '5% carry', 'Net', 'Hands-on', 'Net/hour'].map((h, i) => el('th', { class: i ? 'right' : '', text: h })))),
-            el('tbody', null, el('tr', null, [fmtStake(state.stake), fmtUsd(ec.grossDrop), fmtUsd(ec.gasCost), fmtUsd(ec.oppCost), `${ec.netEv >= 0 ? '+' : ''}${fmtUsd(ec.netEv)}`, `${ec.activeHours}h`, `${fmtUsd(ec.netHr)}/h`].map((v, i) => el('td', { class: `num ${i ? 'right' : ''} ${i === 4 ? (ec.netEv >= 0 ? 'pos' : 'neg') : ''}`, text: v })))),
+            el('thead', null, el('tr', null, ['At risk', 'Your share of drop', 'Gas', 'Net of gas', '5% carry', 'After carry', 'Net/hour'].map((h, i) => el('th', { class: i ? 'right' : '', text: h })))),
+            el('tbody', null, el('tr', null, [fmtStake(state.stake), fmtUsd(ec.grossDrop), fmtUsd(ec.gasCost), fmtUsd(ec.feesNet), fmtUsd(ec.oppCost), fmtUsd(ec.netEv), `${fmtUsd(ec.netHr)}/h`].map((v, i) => el('td', { class: `num ${i ? 'right' : ''} ${i === 3 ? (ec.feesNet > 0 ? 'pos' : 'neg') : i === 5 ? (ec.netEv >= 0 ? 'pos' : 'neg') : ''}`, text: v })))),
           ),
-          el('p', { class: 'note', text: `Your share = stake ÷ TVL × drop pool × implied value. Break-even stake ${ec.minStake >= 1e8 ? 'none: the pool is too diluted' : fmtStake(ec.minStake)}. FARM needs ≥ $5 net and ≥ $3/hour; gas on ${ec.chain} (${ec.gasLabel}).` }),
+          el('p', { class: 'note', text: `Your share = stake ÷ TVL × drop pool × implied value. FARM: ≥ $5 after gas and the 5% carry, and ≥ $3 per hands-on hour; MARGINAL: covers gas only; SKIP: below gas. Break-even stake after carry: ${ec.minStake >= 1e8 ? 'none at this drop pool' : fmtStake(ec.minStake)}. Exit if TVL falls below ${fmtUsd(fe.exit_tvl_usd)} (${DATA.farm_defaults.exit_drop_pct}% = the snapshot's 5th-percentile week).` }),
           sens),
       ),
       block(`Farm plan — ${row.farm_steps.length} steps, priced at the ${fmtStake(fe.stake_usd)} reference stake`, `${fe.hold_days}-day hold on ${fe.chain}: ~$${fe.gas_cost_usd.toFixed(2)} gas, ${fe.active_hours}h hands-on`,
         el('table', { class: 'mini plan' },
-          el('thead', null, el('tr', null, el('th', { text: '#' }), el('th', { text: 'What to do' }), el('th', { text: 'Cost' }), el('th', { text: 'Time' }))),
-          el('tbody', null, steps.map(([act, c, t], i) => el('tr', null, el('td', { class: 'num', text: String(i + 1) }), el('td', { text: act }), el('td', { class: 'num', text: c }), el('td', { class: 'num', text: t }))),
-            el('tr', { class: 'tot' }, el('td'), el('td', { text: 'Total (matches the verdict above at the reference stake)' }), el('td', { class: 'num', text: `~$${fe.gas_cost_usd.toFixed(2)} gas + $${fe.opp_cost_usd.toFixed(2)} carry` }), el('td', { class: 'num', text: `${fe.active_hours}h` }))),
+          el('thead', null, el('tr', null, ['#', 'When', 'What to do', 'Cost', 'Hands-on', 'Tx'].map((h) => el('th', { text: h })))),
+          el('tbody', null, steps.map(([act, c, t], i) => el('tr', null, el('td', { class: 'num', text: String(i + 1) }), el('td', { class: 'num', text: row.farm_plan[i].when }), el('td', { text: act }), el('td', { class: 'num', text: c }), el('td', { class: 'num', text: t }), el('td', { class: 'num', text: String(row.farm_plan[i].tx) }))),
+            el('tr', { class: 'tot' }, el('td'), el('td'), el('td', { text: 'Total: these sums are the verdict above at the reference stake' }), el('td', { class: 'num', text: `~$${fe.gas_cost_usd.toFixed(2)} gas + $${fe.opp_cost_usd.toFixed(2)} carry` }), el('td', { class: 'num', text: `${fe.active_hours}h` }), el('td', { class: 'num', text: String(row.farm_plan.reduce((a, x) => a + x.tx, 0)) }))),
         )),
     ));
     if (!drawer.isConnected) document.body.appendChild(drawer);

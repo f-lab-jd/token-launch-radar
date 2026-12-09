@@ -5,7 +5,7 @@ set -e
 cd "$(dirname "$0")/.."
 CHROME="${CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
 PAGE="file://$PWD/out/dashboard/index.html"
-SLUG="${1:-katana-dex}"
+SLUG="${1:-marginfi-lending}"
 TMP="$(mktemp -d)"
 shot() {
   "$CHROME" --headless=new --disable-gpu --hide-scrollbars --force-device-scale-factor=1 \
