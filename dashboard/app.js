@@ -175,9 +175,9 @@
     const netHr = r2(netEv / Math.max(0.25, activeHours));
     const netRate = (airdropShare * impliedUsd) / Math.max(1, row.tvl_usd) - DATA.farm_defaults.opp_apr * (fe.hold_days / 365);
     const minStake = netRate > 0.0001 ? Math.ceil(gasCost / netRate) : 999999999;
-    // Same rule as lib/model.ts: FARM pays gas and carry with >= $5 and >= $3/hour; MARGINAL covers gas only; SKIP does not.
+    // Same rule as lib/model.ts: FARM clears >= $50 after gas and carry and >= $25/hour; MARGINAL covers gas only; SKIP does not.
     const feesNet = r2(grossDrop - gasCost);
-    const verdict = netEv >= 5 && netHr >= 3 ? 'FARM' : feesNet > 0 ? 'MARGINAL' : 'SKIP';
+    const verdict = netEv >= 50 && netHr >= 25 ? 'FARM' : feesNet > 0 ? 'MARGINAL' : 'SKIP';
     return { chain, gasLabel: gas.label, hold: fe.hold_days, weeks: fe.weeks, activeHours, gasCost, oppCost, totalCost, grossDrop, feesNet, netEv, netHr, minStake, verdict };
   }
 
@@ -296,7 +296,7 @@
         el('span', { class: 'pill ok' }, el('span', { class: 'dot' }), `${acc.watchlist}/${acc.watchlist} watchlist`),
         el('span', { class: `pill ${ok ? 'ok' : 'bad'}` }, el('span', { class: 'dot' }), `Browser refit: ${INTEGRITY.drift}/${INTEGRITY.total} drift`),
         el('button', {
-          type: 'button', class: 'theme-btn', text: state.theme === 'paper' ? 'Obsidian' : 'Paper',
+          type: 'button', class: 'theme-btn', text: state.theme === 'paper' ? 'Dark theme' : 'Light theme',
           onclick: () => { state.theme = state.theme === 'paper' ? 'obsidian' : 'paper'; document.documentElement.setAttribute('data-theme', state.theme); render(); },
         }),
       ),
@@ -340,9 +340,9 @@
       el('div', { class: 'kpis' },
         kpi('Out-of-sample miss', `×${vm.wf_med_mult.toFixed(2)}`, `walk-forward median · flat 0.25×TVL ×${vm.starter_wf_med.toFixed(2)} · leave-one-out ×${vm.loo_med_mult.toFixed(2)} vs ×${vm.starter_loo_med.toFixed(2)}`),
         kpi('Range honesty', `${Math.round(vm.cov50 * 100)}% / ${Math.round(vm.cov80 * 100)}%`, 'of held-out caps inside the printed P25–P75 / P10–P90 bands (stated 50% / 80%)'),
-        kpi('Token odds · Brier', `${om.brier.toFixed(3)} / ${om.wf_brier.toFixed(3)}`, `CV / walk-forward vs ${om.naive_brier.toFixed(3)} base rate · AUC ${om.cv_auc.toFixed(3)} / ${om.wf_auc.toFixed(3)}`),
+        kpi('Token odds · Brier', `${om.brier.toFixed(3)} / ${om.wf_brier.toFixed(3)}`, `CV / walk-forward; one global rate scores ${om.naive_brier.toFixed(3)} · AUC ${om.cv_auc.toFixed(3)} / ${om.wf_auc.toFixed(3)}`),
         kpi('Terms survived', `${keptOf(vm.ablation)} · ${keptOf(om.ablation)}`, 'value · odds candidates; placebo rejected in both'),
-        kpi('Worth farming', `${farmN} of ${acc.ranked}`, `FARM at ${fmtStake(state.stake)} and a ${Math.round(state.airdrop * 100)}% drop pool: pays gas and the 5% carry`),
+        kpi('Worth farming', `${farmN} of ${acc.ranked}`, `FARM at ${fmtStake(state.stake)}, ${Math.round(state.airdrop * 100)}% drop pool: ≥ $50 after gas + carry, ≥ $25/hr`),
         kpi('Watchlist covered', `${I.wl} / ${acc.watchlist}`, `+${acc.offlist} off-list above the floor, +${acc.early} early below it`),
       ),
       filtering ? null : el('p', { class: 'thesis', html: `<b>Implied value = value if a token launches × token odds.</b> Value if it launches comes from TVL on a size curve fitted to ${vm.n_cal} traded peers; token odds come from TVL, <b>no-token age</b>, <b>7-day growth</b>, category and chain count, fitted on ${om.n_clean} peers. All three snapshot signals price every row; no protocol name is hard-coded. Big vaults top the value ranking but a farmer's share there barely covers gas (MARGINAL); the best $/hr is in the early rows (FARM).` }),
@@ -442,7 +442,7 @@
         mkSel('Scope filter', [['all', `All tiers (${acc.ranked})`], ['watchlist', `Watchlist (${acc.watchlist})`], ['offlist', `Off-list ≥$50M (${acc.offlist})`], ['early', `Early <$50M (${acc.early})`]], state.scope, (v) => { state.scope = v; writeHash(); render(); }),
         mkSel('Category filter', [['all', 'All categories'], ...cats.map((c) => [c, c])], state.category, (v) => { state.category = v; writeHash(); render(); }),
         mkSel('Chain filter', [['all', 'All chains'], ...chains.slice(0, 30).map((c) => [c, `${c} (${cc[c]})`])], state.chain, (v) => { state.chain = v; writeHash(); render(); }),
-        mkSel('Verdict filter', [['all', 'All verdicts'], ['FARM', 'FARM: pays gas + carry'], ['MARGINAL', 'MARGINAL: pays gas only'], ['SKIP', 'SKIP: below gas']], state.verdict, (v) => { state.verdict = v; writeHash(); render(); }),
+        mkSel('Verdict filter', [['all', 'All verdicts'], ['FARM', 'FARM: ≥ $50 and ≥ $25/hr'], ['MARGINAL', 'MARGINAL: pays gas, misses bar'], ['SKIP', 'SKIP: below gas']], state.verdict, (v) => { state.verdict = v; writeHash(); render(); }),
         el('button', {
           type: 'button', class: 'chip', 'aria-pressed': state.scope === 'early' && state.verdict === 'FARM' ? 'true' : 'false', text: 'Actionable Early',
           onclick: () => {
@@ -461,8 +461,20 @@
         }) : null,
       );
     }
+    fNodes.push(el('button', { type: 'button', class: 'chip ghost', text: 'Download CSV', title: 'The rows shown, with the farm numbers at the current stake', onclick: downloadCsv }));
     fNodes.push(el('span', { class: 'result-count', text: `${filteredCount} shown` }));
     return el('section', { class: 'card toolbar' }, topRow, el('div', { class: 'filter-row' }, fNodes));
+  }
+
+  function downloadCsv() {
+    const cols = ['rank', 'slug', 'name', 'scope', 'category', 'tvl_usd', 'change_7d', 'age_days', 'cond_value_usd', 'peer_token_odds', 'implied_value_usd'];
+    const lines = [[...cols, 'verdict', 'net_of_gas_usd', 'after_carry_usd', 'net_per_hour_usd'].join(',')];
+    for (const x of filterAndSort(enrichedRows())) {
+      const e = x.m.econ;
+      lines.push([...cols.map((c) => JSON.stringify(x.raw[c] ?? '')), e.verdict, e.feesNet, e.netEv, e.netHr].join(','));
+    }
+    const a = el('a', { href: URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' })), download: 'meridian-radar.csv' });
+    a.click();
   }
 
   function renderBoardTable(list) {
@@ -485,7 +497,7 @@
     const tbody = el('tbody', null, list.map((x) => {
       const r = x.raw, m = x.m, ec = m.econ;
       const vCls = ec.verdict.toLowerCase();
-      const chgCls = r.change_7d == null ? 'dim' : r.change_7d >= 0 ? 'pos' : 'neg';
+      const chgCls = r.change_7d == null || r.change_7d === 0 ? 'dim' : r.change_7d > 0 ? 'pos' : 'neg';
       const chainMeta = r.chains?.length ? r.chains.slice(0, 2).join(', ') + (r.chains.length > 2 ? ` +${r.chains.length - 2}` : '') : 'Unlisted';
       return el('tr', {
         class: 'clickable', 'data-selected': state.selected === r.slug ? 'true' : 'false', tabindex: '0',
@@ -644,18 +656,18 @@
       ['Odds: intercept', sg(contrib[0]), '', 'logit, from the fit'],
       ['Odds: TVL', sg(contrib[1]), '', `ln TVL − 17.5 = ${xs[1].toFixed(2)}`],
       ['Odds: no-token age', sg(contrib[2]), '', `${ageTxt} → min(6, years) − 2 = ${xs[2].toFixed(2)}`],
-      ['Odds: 7-day growth', sg(contrib[3]), '', `${fmtPct(row.change_7d, true)} → tanh(chg/35) = ${xs[3].toFixed(2)}`],
+      ['Odds: 7-day growth', sg(contrib[3]), '', `${fmtPct(row.change_7d, true)} → tanh(chg/35) = ${xs[3].toFixed(2)}; fitted weight ${DATA.odds_model.beta[3].toFixed(2)} (TVL slipping before launch is common)`],
       ['Odds: category', sg(contrib[4]), '', `${row.category || 'Other'}: ${(row.cat_token_rate * 100).toFixed(0)}% of ${row.cat_peer_count} peers record a token`],
       ['Odds: chain count', sg(contrib[5]), '', `${row.chains.length} chain${row.chains.length === 1 ? '' : 's'} → ln(1+n) − 0.8 = ${xs[5].toFixed(2)}`],
       ['= Token odds', `logit ${sg(z)}`, `${(pr * 100).toFixed(1)}%`, 'sigmoid of the sum'],
       ['= Implied value', `×${pr.toFixed(3)}`, fmtUsd(Math.round(cond * pr)), `board.json says ${fmtUsd(row.implied_value_usd)} · rank ${row.rank} (bootstrap ${row.rank_range[0]}–${row.rank_range[1]})`],
     ];
-    const stakes = [500, 1000, 5000, 25000], shares = [0.03, 0.05, 0.08, 0.1];
+    const stakes = [1000, 5000, 10000, 25000], shares = [0.03, 0.05, 0.08, 0.1];
     const sens = el('table', { class: 'mini sens' },
       el('thead', null, el('tr', null, el('th', { text: 'Drop share \\ stake' }), stakes.map((k) => el('th', { class: 'right', text: fmtStake(k) })))),
       el('tbody', null, shares.map((sh) => el('tr', null, el('td', { text: `${Math.round(sh * 100)}%` }), stakes.map((k) => {
         const v = computeFarmEconomics(row, m.implied, k, sh).netEv;
-        return el('td', { class: `right num ${v >= 0 ? 'pos' : 'neg'}`, text: `${v >= 0 ? '+' : ''}${fmtUsd(v)}` });
+        return el('td', { class: `right num ${v >= 0 ? 'pos' : 'neg'}${k === 10000 && sh === 0.05 ? ' ref' : ''}`, text: `${v >= 0 ? '+' : ''}${fmtUsd(v)}` });
       })))),
     );
     const steps = row.farm_steps.map((st) => {
@@ -698,7 +710,7 @@
             el('thead', null, el('tr', null, ['At risk', 'Your share of drop', 'Gas', 'Net of gas', '5% carry', 'After carry', 'Net/hour'].map((h, i) => el('th', { class: i ? 'right' : '', text: h })))),
             el('tbody', null, el('tr', null, [fmtStake(state.stake), fmtUsd(ec.grossDrop), fmtUsd(ec.gasCost), fmtUsd(ec.feesNet), fmtUsd(ec.oppCost), fmtUsd(ec.netEv), `${fmtUsd(ec.netHr)}/h`].map((v, i) => el('td', { class: `num ${i ? 'right' : ''} ${i === 3 ? (ec.feesNet > 0 ? 'pos' : 'neg') : i === 5 ? (ec.netEv >= 0 ? 'pos' : 'neg') : ''}`, text: v })))),
           ),
-          el('p', { class: 'note', text: `Your share = stake ÷ TVL × drop pool × implied value. FARM: ≥ $5 after gas and the 5% carry, and ≥ $3 per hands-on hour; MARGINAL: covers gas only; SKIP: below gas. Break-even stake after carry: ${ec.minStake >= 1e8 ? 'none at this drop pool' : fmtStake(ec.minStake)}. Exit if TVL falls below ${fmtUsd(fe.exit_tvl_usd)} (${DATA.farm_defaults.exit_drop_pct}% = the snapshot's 5th-percentile week).` }),
+          el('p', { class: 'note', text: `Your share = stake ÷ TVL × drop pool × implied value. FARM: ≥ $50 after gas and the 5% carry (your capital's yield elsewhere), and ≥ $25 per hands-on hour; MARGINAL: covers gas, misses that bar; SKIP: below gas. Break-even stake after carry: ${ec.minStake >= 1e8 ? 'none at this drop pool' : fmtStake(ec.minStake)}. Exit if TVL falls below ${fmtUsd(fe.exit_tvl_usd)} (${DATA.farm_defaults.exit_drop_pct}% = the snapshot's 5th-percentile week).` }),
           sens),
       ),
       block(`Farm plan — ${row.farm_steps.length} steps, priced at the ${fmtStake(fe.stake_usd)} reference stake`, `${fe.hold_days}-day hold on ${fe.chain}: ~$${fe.gas_cost_usd.toFixed(2)} gas, ${fe.active_hours}h hands-on`,

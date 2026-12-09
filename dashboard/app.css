@@ -106,3 +106,4 @@ tr.clickable{cursor:pointer}tr.clickable:hover td{background:var(--alt)}
 .sens{margin-top:8px}.sens td.pos{background:var(--accent-soft)}.sens td.neg{background:var(--crimson-soft)}
 .plan td:nth-child(2),.plan td:nth-child(4),.plan td:nth-child(5){white-space:nowrap;font-size:12px}
 @media (max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}.cover-grid,.evid-grid,.detail-grid,.val-grid{grid-template-columns:1fr}}
+.sens td.ref{outline:2px solid var(--ink);outline-offset:-2px;font-weight:700}

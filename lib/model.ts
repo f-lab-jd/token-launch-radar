@@ -970,11 +970,11 @@ export function computeFarmEconomics(
   const netRate = yieldRate - oppRate;
   const minViable = netRate > 0.0001 ? Math.ceil(gasCost / netRate) : 999_999_999;
 
-  // FARM: >= $5 after gas AND the 5% carry, and >= $3 per hands-on hour. MARGINAL: the modelled drop covers gas
-  // but not the carry. SKIP: it does not even cover gas at this stake.
+  // FARM: >= $50 after gas AND the 5% carry, and >= $25 per hands-on hour (worth an afternoon of work).
+  // MARGINAL: the modelled drop covers gas but misses that bar. SKIP: it does not even cover gas at this stake.
   const netOfFees = round2(grossDrop - gasCost);
   let verdict: 'FARM' | 'MARGINAL' | 'SKIP';
-  if (netEv >= 5 && netPerHour >= 3) verdict = 'FARM';
+  if (netEv >= 50 && netPerHour >= 25) verdict = 'FARM';
   else if (netOfFees > 0) verdict = 'MARGINAL';
   else verdict = 'SKIP';
 
@@ -1074,7 +1074,9 @@ export function buildFarmSteps(p: SnapshotProtocol, econ: FarmEconomics, exitDro
     econ.verdict === 'FARM'
       ? `At ${st}, a ${poolPct}% drop pool pays ~$${econ.gross_drop_usd.toFixed(2)} against $${econ.total_cost_usd.toFixed(2)} gas and carry.`
       : econ.verdict === 'MARGINAL'
-        ? `At ${st} the modelled ~$${econ.gross_drop_usd.toFixed(2)} covers gas but not the $${econ.opp_cost_usd.toFixed(2)} carry; hold only capital you would park in this protocol anyway.`
+        ? econ.net_ev_usd < 0
+          ? `At ${st} the modelled ~$${econ.gross_drop_usd.toFixed(2)} covers gas but not the $${econ.opp_cost_usd.toFixed(2)} carry; hold only capital you would park in this protocol anyway.`
+          : `At ${st} the modelled ~$${econ.gross_drop_usd.toFixed(2)} clears gas and carry by only $${econ.net_ev_usd.toFixed(2)}, under the $50 and $25/hour FARM bar; farm it only alongside other positions.`
         : `At ${st} the modelled ~$${econ.gross_drop_usd.toFixed(2)} does not cover gas on this $${(p.tvl_usd / 1e6).toFixed(0)}M TVL pool; skip unless you already hold the position.`;
   const exitNote = `Exit trigger: stop adding and unwind if TVL prints below $${econ.exit_tvl_usd.toLocaleString('en-US')} (${exitDropPct.toFixed(1)}%, the snapshot's 5th-percentile weekly TVL change).`;
   const raw: Array<{ phase: string; action: string; cost: string; time: string; when: string; tx: number }> = [
