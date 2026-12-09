@@ -147,7 +147,7 @@ if (!skipDossier) {
 
 const acc = radar.accounting;
 process.stdout.write(
-  `meridian radar: ${acc.total} protocols accounted (${acc.watchlist} watchlist + ${acc.early} early = ${acc.ranked} ranked | ${acc.live_total} live | ${acc.excl_total} excluded)\n` +
+  `meridian radar: ${acc.total} protocols accounted (${acc.watchlist} watchlist + ${acc.offlist} off-list + ${acc.early} early = ${acc.ranked} ranked | ${acc.live_total} live | ${acc.excl_total} excluded)\n` +
     `meridian radar: Huber LOO ${radar.value_model.loo_med_mult}x (vs ${radar.value_model.starter_loo_med}x), WF ${radar.value_model.wf_med_mult}x (vs ${radar.value_model.starter_wf_med}x), Odds CV AUC ${radar.odds_model.cv_auc}\n` +
     `meridian radar: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} files)${skipDossier ? '' : ', dossier.json'}\n`,
 );

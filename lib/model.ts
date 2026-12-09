@@ -93,7 +93,7 @@ export interface BoardRow {
   listed_at: string | null;
   gecko_id: string | null;
   symbol: string | null;
-  scope: 'watchlist' | 'early';
+  scope: 'watchlist' | 'early' | 'offlist';
   token_status: 'pre-token';
   age_days: number | null;
   cond_value_usd: number;
@@ -117,7 +117,7 @@ export interface ExcludedRow {
   chains: string[];
   tvl_usd: number;
   change_7d: number | null;
-  reason_code: 'cex' | 'bridge_lst' | 'versioned_wrapped' | 'above_floor_parent' | 'live_sibling';
+  reason_code: 'cex' | 'bridge_lst' | 'versioned_wrapped' | 'live_sibling';
   reason_label: string;
 }
 
@@ -148,7 +148,7 @@ export interface AccountingSummary {
   excl_cex: number;
   excl_bridge_lst: number;
   excl_versioned_wrapped: number;
-  excl_above_floor_parent: number;
+  offlist: number;
   excl_live_sibling: number;
   excl_total: number;
 }
@@ -189,6 +189,7 @@ export interface OddsModelSummary {
 
 export interface RadarData {
   as_of: string;
+  board_checksum: string;
   source: string;
   floor_usd: number;
   model_version: string;
@@ -1186,11 +1187,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   // Exact mutually exclusive partition of ALL 758 protocols
   const watchlistProtos: SnapshotProtocol[] = [];
   const earlyProtos: SnapshotProtocol[] = [];
+  const offlistProtos: SnapshotProtocol[] = [];
   const excluded: ExcludedRow[] = [];
   let exclCex = 0;
   let exclBridgeLst = 0;
   let exclVerWrap = 0;
-  let exclAboveFloor = 0;
   let exclSibling = 0;
 
   for (const p of sortedProtos) {
@@ -1236,17 +1237,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         reason_label: VERSIONED_RE.test(p.name) ? 'Versioned deployment suffix (V2/V3/etc.)' : 'Wrapped, staked, or bridged product name',
       });
     } else if (p.tvl_usd >= snapshot.floor_usd) {
-      exclAboveFloor++;
-      excluded.push({
-        slug: p.slug,
-        name: p.name,
-        category: p.category,
-        chains: p.chains,
-        tvl_usd: p.tvl_usd,
-        change_7d: p.change_7d,
-        reason_code: 'above_floor_parent',
-        reason_label: 'Above $50M floor but omitted from house watchlist (parent-protocol sub-product)',
-      });
+      // Above the floor, records no token, passes every name/category rule, yet the house list leaves it
+      // out (DefiLlama names a parent). The watchlist is a floor, not a ceiling: rank it, badged OFF-LIST.
+      offlistProtos.push(p);
     } else if (p.slug.includes('-') && liveRoots.has(p.slug.split('-')[0]!.toLowerCase())) {
       const parent = liveRoots.get(p.slug.split('-')[0]!.toLowerCase())!;
       exclSibling++;
@@ -1299,7 +1292,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }
 
   // Score all ranked candidates (40 Watchlist + 132 Clean Early = 172)
-  const candidates = [...watchlistProtos, ...earlyProtos];
+  const candidates = [...watchlistProtos, ...offlistProtos, ...earlyProtos];
   const [b0, b1] = valueModel.beta;
 
   // Deterministic bootstrap over the calibration peers to measure honest rank uncertainty [P10, P90]
@@ -1374,7 +1367,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       listed_at: s.p.listed_at,
       gecko_id: s.p.gecko_id,
       symbol: s.p.symbol,
-      scope: wlSet.has(s.p.slug) ? 'watchlist' : 'early',
+      scope: wlSet.has(s.p.slug) ? 'watchlist' : s.p.tvl_usd >= snapshot.floor_usd ? 'offlist' : 'early',
       token_status: 'pre-token',
       age_days: s.age,
       cond_value_usd: Math.max(1, Math.round(s.condVal)),
@@ -1424,13 +1417,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     excl_cex: exclCex,
     excl_bridge_lst: exclBridgeLst,
     excl_versioned_wrapped: exclVerWrap,
-    excl_above_floor_parent: exclAboveFloor,
+    offlist: offlistProtos.length,
     excl_live_sibling: exclSibling,
     excl_total: excluded.length,
   };
 
   const radar: RadarData = {
     as_of: snapshot.as_of,
+    board_checksum: boardChecksum(board),
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
     model_version: MODEL_VERSION,
@@ -1497,6 +1491,17 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot, accounting: Ac
     return 'all rows share the same implied_value_usd';
   }
   return null;
+}
+
+/** FNV-1a over "slug:rank:implied" lines; the dashboard recomputes it from its rows to prove they are board.json's. */
+export function boardChecksum(board: Array<{ slug: string; rank: number; implied_value_usd: number }>): string {
+  let h = 0x811c9dc5;
+  const text = board.map((r) => `${r.slug}:${r.rank}:${r.implied_value_usd}`).join('\n');
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
 }
 
 export function dataScript(radar: RadarData): string {
